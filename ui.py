@@ -53,7 +53,7 @@ STEPS = [
     ("price", "③ 工程施工费用核算表", "放入核算表，自动识别单价；原件会存进项目文件夹"),
     ("bid", "④ 招标任务书", "生成《招标任务书》，走招标程序"),
     ("award", "⑤ 中标结果", "确认中标单位与中标价"),
-    ("contract", "⑥ 合同", "施工 / 材料采购 / 服务 三种合同任选"),
+    ("contract", "⑥ 合同", "10 种合同任选（顶部合同类型里换）"),
     ("rest", "⑦ 其余文件", "承诺书、联合承诺、补充协议、用章申请等"),
 ]
 
@@ -1690,7 +1690,7 @@ class App(_DND_BASE):
         act.pack(fill="x")
         ttk.Button(act, text="✓ 记住中标信息（文件到第⑦步生成）",
                    command=self._save_award_info).pack(side="left")
-        ttk.Label(act, text="  生成：景观河道工程维护合同用章申请.xlsx", style="Hint.TLabel").pack(side="left")
+        ttk.Label(act, text="  这一步只记信息；用章申请表到第⑦步「生成其余全部文件」时一起出", style="Hint.TLabel").pack(side="left")
 
     def _use_item_total(self):
         total = sum(it.amount for it in self.items)
@@ -1712,7 +1712,7 @@ class App(_DND_BASE):
     def _build_step_contract(self):
         f = self._step_frame("contract")
         ttk.Label(f, text="⑥ 合同", style="H1.TLabel").pack(anchor="w")
-        ttk.Label(f, text="   三种合同任选一种，其余栏目都按同一份数据自动填。", style="Hint.TLabel").pack(anchor="w")
+        ttk.Label(f, text="   10 种合同任选一种（顶部「合同类型」里换），其余栏目都按同一份数据自动填。", style="Hint.TLabel").pack(anchor="w")
 
         box = ttk.LabelFrame(f, text=" 合同信息 ")
         box.pack(fill="both", expand=True, pady=12)

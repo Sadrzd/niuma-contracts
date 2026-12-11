@@ -8,8 +8,10 @@ dist/
 给AI审查_*/
 *.log
 *.zip
-*.spec
 *.bak_*
 config.json
 *.key
-*.pem
+*.pem源码汇总*.txt
+需求+源码*.txt
+core单独*.txt
+ui单独*.txt
