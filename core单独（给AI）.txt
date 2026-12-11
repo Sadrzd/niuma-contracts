@@ -1,0 +1,3504 @@
+牛马合同生成器 —— core/ 核心逻辑（供评审）
+====================================================================
+
+
+====================================================================
+### core/models.py   （503 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""项目数据模型与派生字段。"""
+import re
+from dataclasses import asdict, dataclass, field
+from datetime import date, timedelta, datetime
+from typing import List, Optional
+
+from .money import fmt_amount, rmb_upper
+
+CONTRACT_TYPES = ["施工合同", "材料采购合同", "服务合同"]
+
+
+@dataclass
+class Item:
+    name: str = ""
+    model: str = ""
+    unit: str = ""
+    qty: float = 0.0
+    note: str = ""
+    price: float = 0.0
+    qty_text: str = ""          # 文字型数量，如“8天”“3人/天”
+
+    @property
+    def amount(self) -> float:
+        try:
+            return round(float(self.qty) * float(self.price), 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @property
+    def qty_display(self):
+        """写进 Excel / 表格里显示的数量。"""
+        if self.qty_text:
+            return self.qty_text
+        if not self.qty:
+            return ""
+        f = float(self.qty)
+        return int(f) if f == int(f) else f
+
+    @property
+    def qty_input(self) -> str:
+        """编辑框里回显的文字。"""
+        return self.qty_text or ("" if not self.qty else
+                                 (str(int(self.qty)) if float(self.qty) == int(self.qty) else str(self.qty)))
+
+
+def cn_date(d: Optional[date]) -> str:
+    if not d:
+        return ""
+    return f"{d.year}年{d.month}月{d.day}日"
+
+
+def dot_date(d: Optional[date]) -> str:
+    if not d:
+        return ""
+    return f"{d.year}.{d.month}.{d.day}"
+
+
+def parse_date(value) -> Optional[date]:
+    # 注意：datetime 是 date 的子类，必须先判 datetime
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not value:
+        return None
+    s = str(value).strip()
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日", "%Y%m%d"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def strip_suffix(s: str, suffixes) -> str:
+    s = (s or "").strip()
+    for suf in suffixes:
+        if suf and s.endswith(suf):
+            return s[: -len(suf)]
+    return s
+
+
+def normalize_location(value: str):
+    """把用户输入的地点规范成 (短地点, 详细地点)，自动补“天津市武清区”。
+
+    '北运河（前进道-老米店闸）'      -> ('天津市武清区北运河（前进道-老米店闸）',
+                                       '天津市武清区北运河（前进道-老米店闸）段。')
+    '武清区北运河…'                  -> 同上
+    '天津市武清区北运河…'            -> 原样
+    """
+    v = (value or "").strip()
+    if not v:
+        return "", ""
+    if "天津市" not in v:
+        v = ("天津市" + v) if "武清" in v else ("天津市武清区" + v)
+    short = strip_suffix(v, ["段。", "段", "。"]).strip()
+    return short, short + "段。"
+
+
+def strip_leading_year(name: str) -> str:
+    return re.sub(r"^\s*\d{2,4}\s*年\s*", "", (name or "").strip())
+
+
+def tidy_text(s):
+    """去掉中文标点前的多余空格，如“80% ，” -> “80%，”。"""
+    if not s:
+        return s or ""
+    import re as _re
+    s = _re.sub(r"[ \t\u3000]+([，。；：、！？）】》”])", r"\1", s)
+    s = _re.sub(r"([（【《“])[ \t\u3000]+", r"\1", s)
+    return s.strip()
+
+
+def to_workday(d, forward=True):
+    """不是工作日就往后（或往前）挪到最近的工作日。"""
+    if d is None:
+        return None
+    step = 1 if forward else -1
+    for _ in range(10):
+        if d.weekday() < 5:
+            return d
+        d = d + timedelta(days=step)
+    return d
+
+
+_DUR_TAIL = r"(?:内)?(?:完工|竣工|完成|结束|交货|供货|服务|养护)"
+
+
+def duration_days(text: str):
+    """工期天数。支持“5天/15个工作日/2周/1个月/二十天”。
+
+    优先取紧挨“完工/竣工/工期/周期/供货”的那个数字；
+    解析不出来返回 None（调用方不得再硬塞默认值）。
+    """
+    t = (text or "").strip()
+    if not t:
+        return None
+    # 1) 紧邻结束语的天数：30天内完工
+    m = re.search(r"(\d+)\s*(?:个)?\s*(?:日历\s*)?天\s*" + _DUR_TAIL, t)
+    if m:
+        return int(m.group(1))
+    # 2) 工作日 / 周 / 月
+    m = re.search(r"(\d+)\s*个?\s*工作日", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*周", t)
+    if m:
+        return int(m.group(1)) * 7
+    m = re.search(r"(\d+)\s*个?\s*月", t)
+    if m:
+        return int(m.group(1)) * 30
+    # 3) 中文数字 + 天
+    cn = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+          "七": 7, "八": 8, "九": 9, "十": 10}
+    m = re.search(r"([一二两三四五六七八九十]{1,3})\s*天", t)
+    if m:
+        g = m.group(1)
+        if g in cn:
+            return cn[g]
+        if g.startswith("十"):
+            return 10 + cn.get(g[1:], 0)
+        if len(g) == 2 and g[0] == "二" and g[1] == "十":
+            return 20
+        if g.endswith("十") and g[0] in cn:
+            return cn[g[0]] * 10
+        if len(g) == 3 and g[1] == "十":
+            return cn.get(g[0], 0) * 10 + cn.get(g[2], 0)
+    # 4) 兜底：任意“X天”
+    m = re.search(r"(\d+)\s*(?:个)?\s*(?:日历\s*)?天", t)
+    return int(m.group(1)) if m else None
+
+
+def guess_location(name: str) -> str:
+    """从项目名称里猜地点，只认“XX（YY）”这种括注，猜不准就返回空。"""
+    s = strip_leading_year(name or "")
+    m = re.search(r"([\u4e00-\u9fa5]{2,10})（([^）]{2,40})）", s)
+    if m:
+        return f"{m.group(1)}（{m.group(2)}）"
+    return ""
+
+
+@dataclass
+class ProjectData:
+    # ---- 基本信息 ----
+    parent_name: str = "景观河道绿化养管及水面保洁项目"
+    project_name: str = ""
+    short_name: str = ""
+    location_input: str = ""
+    content: str = ""
+
+    # ---- 承包方 / 金额 ----
+    contractor: str = ""
+    amount: float = 0.0
+    tax_rate: str = "9"
+    taxpayer: str = "一般纳税人"
+    audit_amount: float = 0.0        # 核算表/综合单价出来的核算金额（招标任务书用）
+    content_source: str = "auto"     # 工程内容来源：auto=按清单拼 / cost_sheet=核算表 / manual=手改
+    apply_date_mode: str = "next"    # 用章申请日期：award=中标通知书当天 / next=次日
+    manual_fields: list = field(default_factory=list)   # 用户手改过的字段，自动填充不得覆盖
+    contract_type: str = "施工合同"
+
+    # ---- 日期 ----
+    sign_date: Optional[date] = None
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    cost_date: Optional[date] = None
+    seal_date: Optional[date] = None
+    audit_date: str = ""
+
+    # ---- 文本字段 ----
+    warranty: str = "无"
+    duration: str = "签订合同后5天内完工。"
+    need_audit: bool = True          # 是否需要报核算申请（False=核算部直接出核算表）
+    bid_method: str = "谈判"
+    pm_name: str = ""
+    pm_phone: str = ""
+    pm_id: str = ""
+    payment: str = "工程竣工验收合格，且结算完成，付清全部工程款。"
+
+    # ---- 服务合同 ----
+    work_days: int = 15
+
+    # ---- 材料采购合同 ----
+    purchase_content: str = ""
+    delivery_start: Optional[date] = None
+    delivery_end: Optional[date] = None
+    warranty_days: int = 365
+    warranty_start: Optional[date] = None
+    payment_extra: str = "结算完成后支付至合同价款的95%，质保结束后支付剩余5%尾款。"
+
+    # ---- 其他 ----
+    service_qual: str = ""           # 测绘资质等级等
+    outputs: dict = field(default_factory=dict)   # 每步生成过哪些文件
+    sign_place_date: Optional[date] = None   # 签字处的日期（默认同签订日期）
+    seal_bid_date: Optional[date] = None     # 招标文件盖章申请日期（默认同合同用章日期）
+    party_a: str = "天津雍阳园林绿化有限公司"
+
+    # ---- 清单 ----
+    items: List[Item] = field(default_factory=list)
+    folder_name: str = ""
+
+    # ---------------- 派生 ----------------
+    @property
+    def base_name(self) -> str:
+        return strip_suffix(self.project_name, ["工程"])
+
+    @property
+    def full_name(self) -> str:
+        if not self.project_name:
+            return ""
+        return f"{self.parent_name}-{self.project_name}"
+
+    @property
+    def item_total(self) -> float:
+        return round(sum(i.amount for i in self.items), 2)
+
+    @property
+    def short_location(self) -> str:
+        return normalize_location(self.location_input)[0]
+
+    @property
+    def full_location(self) -> str:
+        return normalize_location(self.location_input)[1]
+
+    @property
+    def apply_date(self):
+        """合同用章申请日期：中标通知书次日（顺延到工作日）。"""
+        if self.apply_date_mode == "manual":
+            return self.seal_date
+        if self.seal_bid_date:
+            if self.apply_date_mode == "award":
+                return to_workday(self.seal_bid_date)
+            return to_workday(self.seal_bid_date + timedelta(days=1))
+        if self.sign_date:
+            return to_workday(self.sign_date - timedelta(days=1), forward=False)
+        return None
+
+    # ---- 统一日期链：中标 -> 用章申请 -> 签订 -> 开工 -> 竣工 ----
+    @property
+    def valid_sign(self):
+        """签订日期必须晚于中标通知书日期，否则当作没填。"""
+        if not self.sign_date:
+            return None
+        if self.seal_bid_date and self.sign_date <= self.seal_bid_date:
+            return None
+        return self.sign_date
+
+    @property
+    def chain_apply(self):
+        """合同用章申请 = 中标通知书次日；没有中标日则取签订日前一个工作日。"""
+        if self.apply_date_mode == "manual":
+            return self.seal_date
+        if self.seal_bid_date:
+            if self.apply_date_mode == "award":
+                return to_workday(self.seal_bid_date)
+            return to_workday(self.seal_bid_date + timedelta(days=1))
+        if self.sign_date:
+            return to_workday(self.sign_date - timedelta(days=1), forward=False)
+        return self.seal_date
+
+    @property
+    def chain_start(self):
+        """开工 = 签订次日（工作日）；签订日期不合法（≤中标日）时用填的开工日期。"""
+        if "start_date" in (self.manual_fields or []) and self.start_date:
+            return self.start_date
+        if self.valid_sign:
+            return to_workday(self.valid_sign + timedelta(days=1))
+        return self.start_date
+
+    @property
+    def chain_end(self):
+        """竣工 = 开工 + 工期 - 1（含开工当天）。
+
+        手改过就用手改值；工期认不出来时退回手填竣工日，不硬塞 10 天。
+        """
+        if "end_date" in (self.manual_fields or []) and self.end_date:
+            return self.end_date
+        s = self.chain_start
+        if not s:
+            return self.end_date
+        n = duration_days(self.duration)
+        if not n:
+            return self.end_date
+        return s + timedelta(days=max(0, n - 1))
+
+    @property
+    def price_category(self) -> str:
+        """报价类别：施工类 / 服务类 / 材料采购类（按各自模板的性质分）。
+
+        施工类  ：施工、劳务分包、养护分包、养护合同、机械租赁
+        服务类  ：服务、测绘踏勘、绿植租摆、设计
+        采购类  ：材料采购
+        """
+        t = self.contract_type or ""
+        if "材料" in t and ("采购" in t or "购销" in t):
+            return "材料采购类"
+        for kw in ("养护", "劳务", "机械", "施工"):
+            if kw in t:
+                return "施工类"
+        for kw in ("服务", "测绘", "踏勘", "绿植", "租摆", "设计"):
+            if kw in t:
+                return "服务类"
+        return "施工类"
+
+    @property
+    def project_type(self) -> str:
+        cat = self.price_category
+        return "工程施工类" if cat == "施工类" else cat
+
+    @property
+    def main_item_names(self, limit: int = 4):
+        """挑"主要工作内容"：同名合并，按金额（没单价就按数量）从大到小取前几项。"""
+        total = {}
+        order = []
+        for it in self.items:
+            n = (it.name or "").strip()
+            if not n:
+                continue
+            if n not in total:
+                total[n] = 0.0
+                order.append(n)
+            total[n] += float(it.amount) if it.price else float(it.qty or 0)
+        if not order:
+            return []
+        ranked = sorted(order, key=lambda n: (-total[n], order.index(n)))
+        picked = ranked[:max(1, limit)]
+        # 选出来之后，按在清单里出现的先后顺序排，读着顺
+        return [n for n in order if n in picked]
+
+    @property
+    def auto_content(self) -> str:
+        names = self.main_item_names
+        head = f"含{self.base_name}"
+        if names:
+            verb = "及更换" if self.contract_type == "施工合同" else "及"
+            head += verb + "、".join(names)
+        tail = "等工程范围内全部工作内容" if self.contract_type == "服务合同" \
+            else "等施工范围内全部工作内容"
+        return head + tail + "且包含施工所需全部安措费"
+
+    @property
+    def auto_duration(self) -> str:
+        if self.start_date and self.end_date:
+            return f"{cn_date(self.start_date)}-{cn_date(self.end_date)}"
+        return self.duration
+
+    def tokens(self) -> dict:
+        sd = self.sign_date
+        return {
+            "工程名称": self.parent_name,
+            "项目全称": self.full_name,
+            "施工项目": self.project_name,
+            "施工项目_无工程": self.base_name,
+            "项目地点": self.short_location,
+            "工程地点": self.full_location,
+            "工程内容": self.content or self.auto_content,
+            "承包方": self.contractor,
+            "合同金额": fmt_amount(self.amount),
+            "核算金额": fmt_amount(self.audit_amount or self.item_total or self.amount),
+            "项目类型": self.project_type,
+            "报价类别": self.price_category,
+            "金额大写": rmb_upper(self.amount),
+            "税率": self.tax_rate,
+            "签订日期": cn_date(sd),
+            "签订年": sd.year if sd else "",
+            "签订月": sd.month if sd else "",
+            "签订日": sd.day if sd else "",
+            "开工日期": cn_date(self.chain_start),
+            "竣工日期": cn_date(self.chain_end),
+            "质保期": self.warranty,
+            "工期说明": self.duration,
+            "工期天数": self.work_days,
+            "招标方式": self.bid_method,
+            "出成本时间": cn_date(self.cost_date),
+            "项目经理": self.pm_name,
+            "项目经理电话": self.pm_phone,
+            "项目经理身份证": self.pm_id,
+            "付款方式": tidy_text(self.payment),
+            "用章申请日期": cn_date(self.chain_apply),
+            "签约日期": cn_date(self.sign_place_date or self.sign_date),
+            "核算申请日期": self.audit_date,
+            # 材料采购
+            "采购内容": self.purchase_content or self.short_name,
+            "交货开始": cn_date(self.delivery_start),
+            "交货结束": cn_date(self.delivery_end),
+            "质保天数": self.warranty_days,
+            "质保起算": dot_date(self.warranty_start),
+            "付款补充": self.payment_extra,
+            # 其他合同类型用
+            "甲方名称": self.party_a,
+            "服务资质": self.service_qual,
+            "服务期间": (f"{cn_date(self.start_date)} 至 {cn_date(self.end_date)}"
+                         if self.start_date and self.end_date else ""),
+        }
+
+    # ---- 供 excel 使用 ----
+    def price_rows(self):
+        return [
+            {
+                "no": i + 1,
+                "name": it.name,
+                "model": it.model,
+                "unit": it.unit,
+                "qty": it.qty_display,
+                "note": it.note,
+                "price": it.price if it.price else None,
+                "amount": it.amount if it.price else None,
+            }
+            for i, it in enumerate(self.items)
+        ]
+
+    def material_rows(self):
+        return [
+            [it.name, it.model, it.unit, it.qty_display,
+             it.price if it.price else "", it.amount if it.price else "", it.note]
+            for it in self.items
+        ]
+
+    def seal_form_cells(self) -> dict:
+        b5 = (
+            "分包合同主要内容及金额：\n"
+            f"1、{self.project_name}\n"
+            f"{self.contractor}（开工时间：{cn_date(self.chain_start)}，"
+            f"竣工时间：{cn_date(self.chain_end)}。质保期：{self.warranty}）"
+            f"合同金额：{fmt_amount(self.amount)}元。\n\n"
+        )
+        return {
+            "Sheet1!C3": f"申请时间：    {cn_date(self.chain_apply)}",
+            "Sheet1!B4": f"工程名称：{self.parent_name}",
+            "Sheet1!B5": b5,
+            "Sheet2!B3": self.parent_name,
+            "Sheet2!C3": self.project_name,
+            "Sheet2!F3": self.contractor,
+            "Sheet2!G3": float(self.amount),
+        }
+
+    # ---- 序列化 ----
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        for k in ("sign_date", "start_date", "end_date", "cost_date",
+                  "seal_date", "delivery_start", "delivery_end", "warranty_start",
+                  "sign_place_date", "seal_bid_date"):
+            v = getattr(self, k)
+            d[k] = v.isoformat() if v else None
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ProjectData":
+        obj = cls()
+        item_keys = {"name", "model", "unit", "qty", "note", "price", "qty_text"}
+        for k, v in (d or {}).items():
+            if k == "items":
+                obj.items = [Item(**{kk: vv for kk, vv in (it or {}).items() if kk in item_keys})
+                             for it in (v or [])]
+            elif k in ("sign_date", "start_date", "end_date", "cost_date",
+                       "seal_date", "delivery_start", "delivery_end", "warranty_start",
+                       "sign_place_date", "seal_bid_date"):
+                setattr(obj, k, parse_date(v))
+            elif hasattr(obj, k):
+                setattr(obj, k, v)
+        return obj
+
+====================================================================
+### core/paths.py   （98 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""模板/配置目录定位（兼容源码运行、PyInstaller 打包、无写权限的安装目录）。"""
+import os
+import shutil
+import sys
+
+APP_NAME = "牛马合同生成器"
+
+
+def app_dir() -> str:
+    """exe 所在目录（源码运行时是项目根目录）。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def resource_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", app_dir())
+    return app_dir()
+
+
+def _can_write(folder: str) -> bool:
+    """能不能往这个目录里写文件（Program Files 之类通常不行）。"""
+    try:
+        os.makedirs(folder, exist_ok=True)
+        probe = os.path.join(folder, ".write_test")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+_WRITABLE_DIR = None
+
+
+def data_dir() -> str:
+    """放 config.json / templates 的目录。
+
+    优先 exe 旁边（便携）；写不进去就退到 %APPDATA%\\牛马合同生成器。
+    """
+    global _WRITABLE_DIR
+    if _WRITABLE_DIR:
+        return _WRITABLE_DIR
+    base = app_dir()
+    if _can_write(base):
+        _WRITABLE_DIR = base
+        return base
+    appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+    fallback = os.path.join(appdata, APP_NAME)
+    os.makedirs(fallback, exist_ok=True)
+    _WRITABLE_DIR = fallback
+    return fallback
+
+
+def is_portable() -> bool:
+    """配置是不是跟在 exe 旁边。"""
+    return os.path.normpath(data_dir()) == os.path.normpath(app_dir())
+
+
+def templates_root() -> str:
+    """优先用可编辑的 templates 目录，否则用内置的。"""
+    for base in (data_dir(), app_dir()):
+        if os.path.isdir(os.path.join(base, "templates", "docx")):
+            return os.path.join(base, "templates")
+    return os.path.join(resource_dir(), "templates")
+
+
+def tpl_docx(name: str) -> str:
+    return os.path.join(templates_root(), "docx", name)
+
+
+def tpl_xlsx(name: str) -> str:
+    return os.path.join(templates_root(), "xlsx", name)
+
+
+def tpl_static(name: str) -> str:
+    return os.path.join(templates_root(), "static", name)
+
+
+def writable_templates_root() -> str:
+    """要改模板时用这个：保证有一份可写的 templates。"""
+    ext = os.path.join(data_dir(), "templates")
+    if not os.path.isdir(os.path.join(ext, "docx")):
+        src = os.path.join(resource_dir(), "templates")
+        try:
+            if os.path.isdir(src):
+                shutil.copytree(src, ext, dirs_exist_ok=True)
+        except Exception:
+            pass
+    return ext if os.path.isdir(os.path.join(ext, "docx")) else templates_root()
+
+
+def settings_path() -> str:
+    return os.path.join(data_dir(), "config.json")
+
+====================================================================
+### core/money.py   （138 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""人民币金额大写转换。"""
+from decimal import Decimal, ROUND_HALF_UP
+
+DIGITS = "零壹贰叁肆伍陆柒捌玖"
+UNITS = ["", "拾", "佰", "仟"]
+BIG = ["", "万", "亿", "万亿", "兆"]
+
+
+def _four(n: int) -> str:
+    """0 < n < 10000 的四位节大写。"""
+    s = str(n)
+    L = len(s)
+    out = []
+    zero_flag = False
+    for i, ch in enumerate(s):
+        d = int(ch)
+        pos = L - 1 - i
+        if d == 0:
+            zero_flag = True
+            continue
+        if zero_flag and out:
+            out.append("零")
+        zero_flag = False
+        out.append(DIGITS[d])
+        out.append(UNITS[pos])
+    return "".join(out)
+
+
+def _int_upper(n: int) -> str:
+    """非负整数部分大写（不含'元'）。"""
+    if n == 0:
+        return "零"
+    s = str(n)
+    # 从右往左每 4 位一节
+    groups = []
+    while s:
+        groups.append(int(s[-4:]))
+        s = s[:-4]
+    out = []
+    prev_low_digit = None
+    for idx in range(len(groups) - 1, -1, -1):
+        g = groups[idx]
+        if g == 0:
+            if prev_low_digit is not None:
+                prev_low_digit = 0
+            continue
+        if out and (g < 1000 or prev_low_digit == 0):
+            if out[-1] != "零":
+                out.append("零")
+        out.append(_four(g))
+        out.append(BIG[idx])
+        prev_low_digit = g % 10
+    if not out:
+        return "零"
+    return "".join(out)
+
+
+def rmb_upper(value) -> str:
+    """把金额转成中文大写，如 6630 -> 陆仟陆佰叁拾元整。"""
+    try:
+        d = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except Exception:
+        return ""
+    sign = ""
+    if d < 0:
+        sign = "负"
+        d = -d
+    int_part = int(d)
+    cents = int((d - int_part) * 100 + Decimal("0.5"))
+    jiao, fen = divmod(cents, 10)
+
+    if int_part == 0 and jiao == 0 and fen == 0:
+        return "零元整"
+
+    res = sign
+    if int_part > 0:
+        res += _int_upper(int_part) + "元"
+
+    if jiao == 0 and fen == 0:
+        return res + "整"
+
+    if jiao > 0:
+        res += DIGITS[jiao] + "角"
+    elif int_part > 0:
+        res += "零"
+
+    if fen > 0:
+        res += DIGITS[fen] + "分"
+    else:
+        res += "整"
+    return res
+
+
+def fmt_amount(value, decimals=2) -> str:
+    """金额数字格式化：整数不显示小数，有小数保留两位并去掉多余的 0。"""
+    try:
+        d = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except Exception:
+        return str(value)
+    if d == d.to_integral_value():
+        return str(int(d))
+    return f"{d:.{decimals}f}".rstrip("0").rstrip(".")
+
+
+if __name__ == "__main__":
+    cases = [
+        (6630, "陆仟陆佰叁拾元整"),
+        (4800, "肆仟捌佰元整"),
+        (206370, "贰拾万零陆仟叁佰柒拾元整"),
+        (851230, "捌拾伍万壹仟贰佰叁拾元整"),
+        (256684, "贰拾伍万陆仟陆佰捌拾肆元整"),
+        (37500, "叁万柒仟伍佰元整"),
+        (10001, "壹万零壹元整"),
+        (100010000, "壹亿零壹万元整"),
+        (222200, "贰拾贰万贰仟贰佰元整"),
+        (40471.7, "肆万零肆佰柒拾壹元柒角整"),
+        (0.5, "伍角整"),
+        (1.23, "壹元贰角叁分"),
+        (101, "壹佰零壹元整"),
+        (1100, "壹仟壹佰元整"),
+        (100000001, "壹亿零壹元整"),
+        (1002000, "壹佰万零贰仟元整"),
+        (1000, "壹仟元整"),
+        (100, "壹佰元整"),
+        (1000000, "壹佰万元整"),
+        (12345, "壹万贰仟叁佰肆拾伍元整"),
+        (80000, "捌万元整"),
+        (8008, "捌仟零捌元整"),
+    ]
+    ok = True
+    for v, want in cases:
+        got = rmb_upper(v)
+        if got != want:
+            ok = False
+        print(("OK " if got == want else "BAD") + f" {v:>12}  got={got}  want={want}")
+    print("ALL OK" if ok else "SOME FAILED")
+
+====================================================================
+### core/library.py   （164 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""合同类型库 & 其余文件清单（都存成 json，方便随公司模板一年一换）。"""
+import json
+import os
+
+from .paths import (templates_root, writable_templates_root)
+
+# ---------------------------------------------------------------------------
+# 合同类型
+# ---------------------------------------------------------------------------
+DEFAULT_TYPES = [
+    {"key": "施工合同", "name": "施工合同 · 园林绿化工程施工合同", "file": "施工合同.docx"},
+    {"key": "材料采购合同", "name": "材料采购合同 · 园林绿化材料购销合同", "file": "材料采购合同.docx"},
+    {"key": "服务合同", "name": "服务合同 · 园林绿化服务合同", "file": "服务合同.docx"},
+    {"key": "机械租赁合同", "name": "机械租赁合同", "file": "机械租赁合同.docx"},
+    {"key": "劳务合同", "name": "劳务分包合同 · 园林绿化劳务分包", "file": "劳务合同.docx"},
+    {"key": "养护分包合同", "name": "养护分包合同 · 园林绿化养护合同", "file": "养护分包合同.docx"},
+    {"key": "养护合同", "name": "养护合同 · 委托方/服务方版", "file": "养护合同范本.docx"},
+    {"key": "测绘踏勘合同", "name": "测绘踏勘合同", "file": "测绘踏勘合同.docx"},
+    {"key": "绿植租摆合同", "name": "绿植租摆服务合同", "file": "绿植租摆服务合同.docx"},
+    {"key": "设计合同", "name": "建设工程设计合同", "file": "设计合同.docx"},
+]
+
+
+def _read_json(path, default):
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return default
+
+
+def contracts_path():
+    return os.path.join(writable_templates_root(), "contracts.json")
+
+
+def load_contract_types():
+    data = _read_json(contracts_path(), None)
+    if not data:
+        data = _read_json(os.path.join(templates_root(), "contracts.json"), None)
+    if isinstance(data, dict):
+        data = data.get("types")
+    if not isinstance(data, list) or not data:
+        data = DEFAULT_TYPES
+    # 补齐：文件不存在就标出来
+    out = []
+    for t in data:
+        if not isinstance(t, dict) or not t.get("key"):
+            continue
+        item = {"key": t["key"], "name": t.get("name") or t["key"],
+                "file": t.get("file") or (t["key"] + ".docx")}
+        item["exists"] = _contract_exists(item["file"])
+        out.append(item)
+    return out or [dict(t, exists=True) for t in DEFAULT_TYPES]
+
+
+def _contract_exists(fn):
+    for base in (writable_templates_root(), templates_root()):
+        if os.path.exists(os.path.join(base, "docx", fn)):
+            return True
+    return False
+
+
+def contract_file_for(key):
+    for t in load_contract_types():
+        if t["key"] == key:
+            return t["file"]
+    return "施工合同.docx"
+
+
+def contract_keys():
+    return [t["key"] for t in load_contract_types()]
+
+
+def contract_names():
+    return [t["name"] for t in load_contract_types()]
+
+
+def key_of_name(name):
+    for t in load_contract_types():
+        if t["name"] == name:
+            return t["key"]
+    return name
+
+
+def save_contract_types(types):
+    p = contracts_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"types": types}, f, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# 其余文件
+# ---------------------------------------------------------------------------
+DEFAULT_OTHERS = [
+    {"key": "commit6", "name": "6、承诺书.docx", "tpl": "承诺书6.docx", "kind": "docx", "on": True},
+    {"key": "safety", "name": "7、安全生产责任书.docx", "tpl": "安全生产责任书.docx",
+     "kind": "copy", "on": True},
+    {"key": "commit7", "name": "7、承诺书.docx", "tpl": "承诺书7.docx", "kind": "docx", "on": True},
+    {"key": "joint8", "name": "8、联合承诺.docx", "tpl": "联合承诺8.docx", "kind": "docx", "on": True},
+    {"key": "supplement", "name": "补充协议.docx", "tpl": "补充协议.docx", "kind": "docx", "on": True},
+    {"key": "seal_contract", "name": "景观河道工程维护合同用章申请.xlsx",
+     "tpl": "合同用章申请.xlsx", "kind": "seal_form", "on": True},
+    {"key": "seal_bid", "name": "景观河道招标文件盖章申请.docx",
+     "tpl": "招标文件盖章申请.docx", "kind": "docx", "on": True},
+    {"key": "list_noprice", "name": "合同与承诺书后附清单.xlsx", "tpl": "", "kind": "list_noprice", "on": True},
+    {"key": "list_price", "name": "联合承诺后附清单.xlsx", "tpl": "", "kind": "list_price", "on": True},
+]
+
+KIND_LABEL = {
+    "docx": "按占位符填（Word）",
+    "copy": "原样复制",
+    "seal_form": "合同用章申请（按单元格填）",
+    "list_noprice": "后附清单（无单价）",
+    "list_price": "后附清单（含单价）",
+}
+
+
+def others_path():
+    return os.path.join(writable_templates_root(), "others.json")
+
+
+def load_others():
+    data = _read_json(others_path(), None)
+    if not data:
+        data = _read_json(os.path.join(templates_root(), "others.json"), None)
+    if isinstance(data, dict):
+        data = data.get("items")
+    if not isinstance(data, list) or not data:
+        data = DEFAULT_OTHERS
+    out = []
+    for it in data:
+        if not isinstance(it, dict) or not it.get("name"):
+            continue
+        out.append({
+            "key": it.get("key") or it["name"],
+            "name": it["name"],
+            "tpl": it.get("tpl") or "",
+            "kind": it.get("kind") or "docx",
+            "on": bool(it.get("on", True)),
+        })
+    return out
+
+
+def save_others(items):
+    p = others_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"items": items}, f, ensure_ascii=False, indent=2)
+
+
+def ensure_defaults():
+    """第一次运行时，把默认配置写到 exe 旁边，方便用户直接改。"""
+    base = writable_templates_root()
+    cp = os.path.join(base, "contracts.json")
+    op = os.path.join(base, "others.json")
+    if not os.path.exists(cp):
+        save_contract_types(DEFAULT_TYPES)
+    if not os.path.exists(op):
+        save_others(DEFAULT_OTHERS)
+
+====================================================================
+### core/importers.py   （301 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""从 Excel / 剪贴板导入工程量清单。
+
+兼容几种常见的表头写法：
+  · 序号 / 名称 / 型号 / 单位 / 数量 / 备注 / 单价 / 金额
+  · 序号 / 位置 / 类别 / 单位 / 数量 / 备注          （服务类清单）
+  · 序号 / 位置 / 设施类别 / 问题描述 / 单位 / 数量 / 维修内容 / 备注
+  · 材料名称 / 规格 / 单位 / 数量 / 单价(元) / 合计(元) / 备注
+数量允许是“8天”“3人/天”这种文字，会保留原文并把能认出来的数字用于算金额。
+"""
+import os
+import re
+
+from .models import Item
+
+NAME_KEYS = ["材料名称", "子目名称", "清单名称", "项目名称", "设施类别", "维修项目",
+             "工作内容", "服务内容", "名称", "类别", "工序", "项目", "品名"]
+MODEL_KEYS = ["型号规格", "规格型号", "型号", "规格"]
+UNIT_KEYS = ["计量单位", "单位"]
+QTY_KEYS = ["数量", "工程量"]
+NOTE_KEYS = ["备注", "说明"]
+PRICE_KEYS = ["综合单价", "单价（元）", "单价(元)", "单价"]
+AMOUNT_KEYS = ["合计（元）", "合计(元)", "金额（元）", "金额(元)", "金额", "合计"]
+NO_KEYS = ["序号"]
+DESC_KEYS = ["问题描述", "维修内容", "位置", "地点", "部位", "路段"]
+
+SKIP_TOTAL = ("合计", "小计", "总计")
+
+
+def _norm(v) -> str:
+    if v is None:
+        return ""
+    return str(v).replace("\u3000", " ").strip()
+
+
+def _num(v):
+    if v is None:
+        return 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = _norm(v).replace(",", "")
+    m = re.search(r"-?\d+(\.\d+)?", s)
+    return float(m.group()) if m else 0.0
+
+
+def _qty_of(cell):
+    """返回 (数值, 原始文字)。文字型的“8天”保留原文，数值取 8。"""
+    if cell is None:
+        return 0.0, ""
+    if isinstance(cell, (int, float)):
+        return float(cell), ""
+    s = _norm(cell)
+    if not s:
+        return 0.0, ""
+    try:
+        return float(s), ""
+    except ValueError:
+        pass
+    m = re.search(r"\d+(\.\d+)?", s)
+    return (float(m.group()) if m else 1.0), s
+
+
+def _match_key(text, keys):
+    t = _norm(text)
+    if not t:
+        return None
+    for k in keys:
+        if k == t or t == k + "（元）" or t == k + "(元)":
+            return k
+    for k in keys:
+        if k in t:
+            return k
+    return None
+
+
+def _header_map(row):
+    """判断一行是否表头，返回 {字段: 列号}，desc 为列号列表。"""
+    mapping = {}
+    desc = []
+    for idx, cell in enumerate(row):
+        t = _norm(cell)
+        if not t or len(t) > 12:
+            continue
+        if _match_key(t, DESC_KEYS):
+            desc.append(idx)
+            continue
+        for field, keys in (
+            ("no", NO_KEYS), ("name", NAME_KEYS), ("model", MODEL_KEYS),
+            ("unit", UNIT_KEYS), ("qty", QTY_KEYS), ("note", NOTE_KEYS),
+            ("price", PRICE_KEYS), ("amount", AMOUNT_KEYS),
+        ):
+            if field in mapping:
+                continue
+            if _match_key(t, keys):
+                mapping[field] = idx
+                break
+    if desc:
+        mapping["desc"] = desc
+    return mapping
+
+
+def _score(mapping):
+    if "name" not in mapping:
+        return -1
+    core = sum(1 for k in ("name", "unit", "qty") if k in mapping)
+    return core * 10 + len(mapping)
+
+
+FIELD_LABEL = {"no": "序号", "name": "名称", "model": "型号", "unit": "单位",
+               "qty": "数量", "note": "备注", "price": "单价",
+               "amount": "金额", "desc": "位置/描述"}
+
+
+def describe_mapping(mapping, header_cells):
+    parts = []
+    for f in ("no", "name", "model", "unit", "qty", "note", "price", "amount", "desc"):
+        if f not in mapping:
+            continue
+        idxs = mapping[f] if isinstance(mapping[f], list) else [mapping[f]]
+        names = []
+        for i in idxs:
+            cell = _norm(header_cells[i]) if i < len(header_cells) else ""
+            names.append(cell or chr(65 + i))
+        parts.append(f"{FIELD_LABEL[f]}→{'、'.join(names)}")
+    return "，".join(parts)
+
+
+def sheet_to_items(rows):
+    """rows: 二维列表。返回 (items, 表头行下标, 映射说明)"""
+    best = (None, -1, -10)
+    for i, row in enumerate(rows[:15]):
+        m = _header_map(row)
+        s = _score(m)
+        if s > best[2]:
+            best = (m, i, s)
+    mapping, hidx, score = best
+    if not mapping or "name" not in mapping:
+        return [], None, ""
+
+    def cell(row, field):
+        if field not in mapping:
+            return None
+        idxs = mapping[field] if isinstance(mapping[field], list) else [mapping[field]]
+        vals = []
+        for i in idxs:
+            if i < len(row):
+                v = _norm(row[i])
+                if v:
+                    vals.append(v)
+        if not vals:
+            return None
+        return "；".join(vals)
+
+    items = []
+    for row in rows[hidx + 1:]:
+        if not any(_norm(c) for c in row):
+            continue
+        name = cell(row, "name") or ""
+        if not name or name in SKIP_TOTAL:
+            continue
+        if any(_norm(c) in SKIP_TOTAL for c in row[:2]):
+            continue
+        qty, qty_text = _qty_of(row[mapping["qty"]]) if "qty" in mapping and mapping["qty"] < len(row) else (0.0, "")
+        item = Item(
+            name=name,
+            model=cell(row, "model") or "",
+            unit=cell(row, "unit") or "",
+            qty=qty,
+            qty_text=qty_text,
+            note=cell(row, "note") or "",
+            price=_num(row[mapping["price"]]) if "price" in mapping and mapping["price"] < len(row) else 0.0,
+        )
+        extra = cell(row, "desc")
+        if extra:
+            item.note = f"{extra}；{item.note}" if item.note else extra
+        items.append(item)
+    return items, hidx, describe_mapping(mapping, rows[hidx] if hidx >= 0 else [])
+
+
+def _load_sheets(path):
+    """返回 [(工作表名, 二维列表), ...]"""
+    ext = os.path.splitext(path)[1].lower()
+    out = []
+    if ext == ".xls":
+        try:
+            import xlrd
+        except ImportError:
+            raise RuntimeError("读取 .xls 需要 xlrd，请先把文件另存为 .xlsx")
+        book = xlrd.open_workbook(path)
+        for sh in book.sheets():
+            out.append((sh.name, [[sh.cell_value(r, c) for c in range(sh.ncols)]
+                                  for r in range(sh.nrows)]))
+    else:
+        from openpyxl import load_workbook
+        wb = load_workbook(path, data_only=True)
+        for ws in wb.worksheets:
+            out.append((ws.title, [list(r) for r in ws.iter_rows(values_only=True)]))
+        wb.close()
+    return out
+
+
+_NOISE = re.compile(r"^(附件\s*\d+\s*[:：]?|附件[一二三四五六七八九十]+\s*[:：]?|附表\s*\d*\s*[:：]?)\s*$")
+_LEAD_NO = re.compile(r"^\s*(\d+(\.\d+)*[.、\)）]\s*|[一二三四五六七八九十]+[、.]\s*)")
+
+
+_TITLE_HINT = re.compile(r"(工程|项目|服务|维修|养护|改造|采购|建设)")
+
+
+def read_title(path):
+    """从清单前两行里猜“施工项目全称”。
+
+    规则：只看标题行/表头行；跳过带分号的备注单元格；优先第 1 行、
+    含“工程/项目/服务…”字样的短文本；实在没有就用文件名。
+    """
+    base = os.path.splitext(os.path.basename(path or ""))[0]
+    try:
+        sheets = _load_sheets(path)
+    except Exception:
+        return _LEAD_NO.sub("", base).strip()
+    for _, rows in sheets:
+        cands = []
+        for ri, row in enumerate(rows[:2]):
+            for cell in row:
+                s = _norm(cell)
+                if not s or len(s) < 6 or len(s) > 60:
+                    continue
+                if _NOISE.match(s):
+                    continue
+                if "；" in s or ";" in s or "，" in s:
+                    continue                    # 数据行的备注，不是标题
+                if not _TITLE_HINT.search(s):
+                    continue
+                cands.append((ri, len(s), s))
+        if cands:
+            cands.sort()
+            return _LEAD_NO.sub("", cands[0][2]).strip(" ：:-—")
+    return _LEAD_NO.sub("", base).strip()
+
+
+def guess_short(path, title=""):
+    """猜一个简短的“项目简称”，用作文件夹名。"""
+    base = os.path.splitext(os.path.basename(path or ""))[0]
+    s = _LEAD_NO.sub("", base)
+    s = re.sub(r"^\s*\d{2,4}\s*[.\-_年]\s*\d{0,2}\s*[.\-_月]?\s*\d{0,2}\s*日?\s*", "", s)
+    s = re.sub(r"(工程量清单|综合单价清单|工程量|清单|报价单|报价|综合单价表|综合单价|单价表|单价)$", "", s)
+    s = s.strip(" -_()（）[]【】")
+    if s:
+        return s
+    if title:
+        t = re.sub(r"^\s*\d{2,4}\s*年\s*", "", title)
+        return t.strip()
+    return ""
+
+
+def guess_date_from_name(filename):
+    """从文件名里找日期，如 2026.10.27堰桥灯维修 / 26.9.28郊野公园展牌。"""
+    from datetime import date as _date
+
+    s = os.path.splitext(os.path.basename(filename or ""))[0]
+
+    def _mk(y, m, d):
+        try:
+            return _date(int(y), int(m), int(d))
+        except ValueError:
+            return None
+
+    m = re.search(r"(20\d{2})\s*[.\-/_年]\s*(\d{1,2})\s*[.\-/_月]\s*(\d{1,2})", s)
+    if m:
+        return _mk(m.group(1), m.group(2), m.group(3))
+    m = re.search(r"(?<!\d)(\d{2})\s*[.\-/_]\s*(\d{1,2})\s*[.\-/_]\s*(\d{1,2})(?!\d)", s)
+    if m:
+        return _mk(2000 + int(m.group(1)), m.group(2), m.group(3))
+    return None
+
+
+def import_list_file(path):
+    """一次拿到：清单行、识别说明、标题。"""
+    items, info = import_xlsx(path)
+    return items, info, read_title(path)
+
+
+def import_xlsx(path):
+    """返回 (items, 说明文字)"""
+    best = ([], "")
+    for name, rows in _load_sheets(path):
+        items, hidx, desc = sheet_to_items(rows)
+        if len(items) > len(best[0]):
+            best = (items, f"{name} 第{hidx + 1}行表头：{desc}" if hidx is not None else "")
+    return best
+
+
+def parse_tsv(text):
+    """解析从 Excel 复制出来的制表符文本。"""
+    rows = []
+    for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line.strip():
+            continue
+        rows.append(line.split("\t"))
+    items, hidx, desc = sheet_to_items(rows)
+    return items, desc
+
+====================================================================
+### core/reader.py   （648 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""从 PDF / 图片 / Word / Excel 里读出核算单价表和中标通知书的信息。
+
+原则：能读多少读多少，读不准的一律交给界面上的“核对”窗口让人改，
+绝不让猜出来的数字直接进正式文件。
+"""
+import os
+import re
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
+
+
+def kind_of(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        return "pdf"
+    if ext in IMAGE_EXT:
+        return "image"
+    if ext in (".docx", ".doc"):
+        return "word"
+    if ext in (".xlsx", ".xls"):
+        return "excel"
+    return "other"
+
+
+# --------------------------------------------------------------------------
+# 取文本 / 表格
+# --------------------------------------------------------------------------
+def _read_pdf_pypdf(path):
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        raise RuntimeError("缺少 PDF 解析组件（pdfplumber / pypdf），无法读取 PDF。")
+    reader = PdfReader(path)
+    parts = []
+    for page in reader.pages:
+        try:
+            parts.append(page.extract_text() or "")
+        except Exception:
+            pass
+    return "\n".join(parts), []
+
+
+_RE_PRICE = re.compile(r"单价|金额|合价|综合单价")
+_RE_NAME = re.compile(r"名称|材料|项目名|类别|品名|工序|内容")
+
+
+def _merge_tables(tables):
+    """宽表常被拆成左右两块或前后两页，这里按“行数相同 + 一块有名称、一块有单价”拼回去。"""
+    result = [list(t) for t in tables]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(result)):
+            for j in range(len(result)):
+                if i == j:
+                    continue
+                a, b = result[i], result[j]
+                if len(a) != len(b) or not a:
+                    continue
+                ha = "".join(str(c) for c in a[0])
+                hb = "".join(str(c) for c in b[0])
+                if _RE_NAME.search(ha) and _RE_PRICE.search(hb) and not _RE_PRICE.search(ha):
+                    merged = [a[k] + b[k] for k in range(len(a))]
+                    rest = [x for k, x in enumerate(result) if k not in (i, j)]
+                    rest.append(merged)
+                    result = rest
+                    changed = True
+                    break
+            if changed:
+                break
+    return result
+
+
+def read_pdf(path):
+    """返回 (整页文本, 所有表格)。没有 pdfplumber 时退回 pypdf（只有文字）。"""
+    try:
+        import pdfplumber
+    except ImportError:
+        return _read_pdf_pypdf(path)
+    text_parts, tables = [], []
+    try:
+        with pdfplumber.open(path) as pdf:
+            for page in pdf.pages:
+                try:
+                    text_parts.append(page.extract_text() or "")
+                except Exception:
+                    pass
+                try:
+                    for t in page.extract_tables() or []:
+                        if t and len(t) >= 2:
+                            tables.append([[_s(c) for c in row] for row in t])
+                except Exception:
+                    pass
+    except Exception:
+        return _read_pdf_pypdf(path)
+    return "\n".join(text_parts), _merge_tables(tables)
+
+
+def _s(c):
+    return "" if c is None else str(c).strip()
+
+
+def read_docx(path):
+    try:
+        from docx import Document
+    except ImportError:
+        return "", []
+    doc = Document(path)
+    lines = [p.text for p in doc.paragraphs]
+    tables = []
+    for t in doc.tables:
+        rows = []
+        for row in t.rows:
+            seen, vals = set(), []
+            for c in row.cells:
+                if id(c._tc) in seen:
+                    continue
+                seen.add(id(c._tc))
+                vals.append(c.text.strip())
+            rows.append(vals)
+        if len(rows) >= 2:
+            tables.append(rows)
+    return "\n".join(lines), tables
+
+
+def read_excel(path):
+    from .importers import _load_sheets
+    text_parts, tables = [], []
+    for name, rows in _load_sheets(path):
+        tables.append([["" if c is None else str(c).strip() for c in r] for r in rows])
+        text_parts.append(name)
+    return "\n".join(text_parts), tables
+
+
+_CACHE = {}
+
+
+def read_any(path):
+    """带缓存的 read_any —— 同一张图不会重复 OCR。"""
+    try:
+        key = (os.path.abspath(path), os.path.getmtime(path))
+    except OSError:
+        key = (os.path.abspath(path or ""), 0)
+    if key in _CACHE:
+        return _CACHE[key]
+    res = _read_any_impl(path)
+    _CACHE.clear()
+    _CACHE[key] = res
+    return res
+
+
+def _read_any_impl(path):
+    """返回 (kind, 文本, 表格列表)。图片和扫描版 PDF 会走 OCR。"""
+    k = kind_of(path)
+    try:
+        if k == "pdf":
+            t, tb = read_pdf(path)
+            if not (t or "").strip() and not tb:
+                t2, tb2 = _ocr_pdf(path)
+                if t2 or tb2:
+                    return "pdf-ocr", t2, tb2
+            return k, t, tb
+        if k == "word":
+            t, tb = read_docx(path)
+            return k, t, tb
+        if k == "excel":
+            t, tb = read_excel(path)
+            return k, t, tb
+        if k == "image":
+            return _ocr_image_file(path)
+    except Exception:
+        return k, "", []
+    return k, "", []
+
+
+def _ocr_image_file(path):
+    from . import ocr
+    img = ocr.prepare_image(path)
+    data = ocr.ocr_image_auto(img)
+    if not data.get("ok"):
+        return "image", "", []
+    words = data.get("words") or []
+    text = "\n".join(data.get("lines") or [])
+    tables = []
+    tb = ocr.reconstruct_table(words)
+    if tb:
+        tables.append(tb)
+    return "image-ocr", text, tables
+
+
+def _ocr_pdf(path):
+    """扫描版 PDF：把每页里的图片抠出来做 OCR。"""
+    from . import ocr
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return "", []
+    try:
+        reader = PdfReader(path)
+    except Exception:
+        return "", []
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="shuiwu_pdf_")
+    texts, tables = [], []
+    for i, page in enumerate(reader.pages[:8]):
+        try:
+            images = list(page.images)
+        except Exception:
+            images = []
+        for j, im in enumerate(images[:1]):
+            try:
+                p = os.path.join(tmp, f"p{i}_{j}.png")
+                with open(p, "wb") as f:
+                    f.write(im.data)
+                _, t, tb = _ocr_image_file(p)
+                if t:
+                    texts.append(t)
+                tables.extend(tb)
+            except Exception:
+                continue
+    return "\n".join(texts), tables
+
+
+def despace_cjk(text):
+    """OCR 出来的中文常常一个字一个空格，这里去掉中文字之间的空格（不动换行）。"""
+    return re.sub(r"(?<=[\u4e00-\u9fa5])[ \t\u3000]+(?=[\u4e00-\u9fa5])", "", text or "")
+
+
+# --------------------------------------------------------------------------
+# 解析：综合单价 / 工程量
+# --------------------------------------------------------------------------
+_NUM = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _num(s):
+    if s is None:
+        return None
+    s = str(s).replace(",", "").replace("，", "").strip()
+    m = _NUM.search(s)
+    return float(m.group()) if m else None
+
+
+def parse_price_table(tables):
+    """从表格里抽 名称/单位/数量/单价/金额。返回 (行, 说明)。行是 dict。"""
+    from .importers import sheet_to_items
+
+    best, best_desc, best_score = [], "", -1
+    for tb in tables:
+        try:
+            items, hidx, desc = sheet_to_items(tb)
+        except Exception:
+            continue
+        score = len(items) * 10 + sum(1 for it in items if it.price)
+        if score > best_score:
+            best, best_desc, best_score = items, desc, score
+    if best:
+        rows = [{"name": it.name, "model": it.model, "unit": it.unit,
+                 "qty": it.qty, "note": it.note, "price": it.price}
+                for it in best]
+        return rows, ("表格 " + best_desc if best_desc else "表格")
+
+    # 没有规范表头时，按“有名字又有数字”的行硬凑
+    out = []
+    for tb in tables:
+        for row in tb:
+            cells = [(c or "").strip() for c in row]
+            texts = [c for c in cells if c and not _NUM.fullmatch(c)]
+            nums = [_num(c) for c in cells if c and _NUM.fullmatch(c)]
+            if len(texts) >= 1 and len(nums) >= 1:
+                name = max(texts, key=len)
+                if len(name) >= 2:
+                    out.append({"name": name, "model": "", "unit": "",
+                                "qty": nums[0] if nums else 0,
+                                "price": nums[-1] if len(nums) >= 2 else 0})
+    return out, ("按行猜的" if out else "")
+
+
+_LINE_ROW = re.compile(
+    r"^\s*(?:\d+[.、\s]+)?(?P<name>[\u4e00-\u9fa5A-Za-z（）()\-\s]{2,30}?)\s+"
+    r"(?P<unit>[\u4e00-\u9fa5/三个项块米平方]{0,4})\s+"
+    r"(?P<qty>\d+(?:\.\d+)?)\s+"
+    r"(?P<price>\d+(?:\.\d+)?)(?:\s+(?P<amount>\d+(?:\.\d+)?))?\s*$")
+
+
+def parse_price_text(text):
+    """纯文本兜底：找“名称 单位 数量 单价 [金额]”这种行。"""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or len(line) < 6:
+            continue
+        m = _LINE_ROW.match(line)
+        if not m:
+            continue
+        name = m.group("name").strip(" .、")
+        if not name:
+            continue
+        out.append({"name": name, "unit": (m.group("unit") or "").strip(),
+                    "qty": float(m.group("qty")),
+                    "price": float(m.group("price"))})
+    return out
+
+
+def total_from_tables(tables):
+    """从表格里找“合计/总计”那一行的金额。"""
+    for tb in tables:
+        for row in tb:
+            cells = [_s(c) for c in row]
+            if not any(c in ("合计", "总计", "小计", "总价", "合 计") for c in cells):
+                continue
+            nums = [_num(c) for c in cells if _num(c) is not None]
+            if nums:
+                return nums[-1]
+    return None
+
+
+def total_from_text(text):
+    """找“合计/总计/总价”后面的金额。只在同一行里找，避免把年份当金额。"""
+    pat = re.compile(r"^\s*(?:合\s*计|总\s*计|总\s*价|小\s*计)[^\d]{0,8}([\d,，]+(?:\.\d+)?)\s*(元)?\s*$")
+    for line in (text or "").splitlines():
+        m = pat.match(line.strip())
+        if m:
+            v = _num(m.group(1))
+            if v:
+                return v
+    return None
+
+
+# --------------------------------------------------------------------------
+# 解析：中标通知书
+# --------------------------------------------------------------------------
+AWARD_UNIT_PATTERNS = [
+    # “确定 XXX 为中标人 / 中标单位”
+    r"([\u4e00-\u9fa5（）()A-Za-z·]{4,40}?)\s*(?:为|是)\s*(?:本项目|本工程|该项目|该工程)?\s*中\s*标\s*(?:人|单位)",
+    # “中标人：XXX” / “中标单位 XXX”
+    r"中\s*标\s*(?:人|单位)\s*[：:]\s*([\u4e00-\u9fa5（）()A-Za-z·]{3,40})",
+    r"([\u4e00-\u9fa5（）()A-Za-z·]{4,40}?)\s*(?:为|是)\s*(?:本项目|本工程)?\s*成\s*交\s*(?:人|单位)",
+    r"成\s*交\s*(?:人|单位)\s*[：:]\s*([\u4e00-\u9fa5（）()A-Za-z·]{3,40})",
+]
+# 抬头式：“天津XX有限公司：”（OCR 可能把冒号认成 · 或 .）
+AWARD_ADDRESSEE = re.compile(
+    r"^\s*([\u4e00-\u9fa5（）()A-Za-z·]{4,40}?(?:公司|集团|工作室|事务所|中心|厂|店))"
+    r"\s*[：:·.。*，,]*\s*$")
+# 这些是代词/泛称，不能当承包方
+_NOT_A_NAME = ("你单位", "我单位", "贵单位", "该公司", "中标人", "中标单位",
+               "成交人", "投标人", "承包方", "甲方", "乙方")
+AWARD_AMOUNT_PATTERNS = [
+    r"中\s*标\s*(?:价|金\s*额|价\s*款|总\s*价)[^\d]{0,10}([\d,，]+(?:\.\d+)?)\s*元?",
+    r"成\s*交\s*(?:价|金\s*额)[^\d]{0,10}([\d,，]+(?:\.\d+)?)\s*元?",
+    r"合同\s*(?:价|金\s*额|总\s*价)[^\d]{0,10}([\d,，]+(?:\.\d+)?)\s*元?",
+    r"人\s*民\s*币[^\d]{0,6}([\d,，]+(?:\.\d+)?)\s*元?",
+]
+AWARD_DATE = re.compile(r"(20\d{2})\s*[年.\-/]\s*(\d{1,2})\s*[月.\-/]\s*(\d{1,2})")
+
+
+def _clean_company(s):
+    s = re.sub(r"\s+", "", s or "")
+    for tail in ("为中标人", "为中标单位", "为成交人", "中标人", "中标单位", "的", "："):
+        if s.endswith(tail):
+            s = s[: -len(tail)]
+    return s.strip()
+
+
+def parse_award(text):
+    """返回 {'contractor','amount','date','tax','duration'}"""
+    t = despace_cjk(text or "")
+    flat = re.sub(r"\s+", "", t)
+    res = {"contractor": "", "amount": None, "date": None, "tax": "", "duration": ""}
+
+    # 抬头：前几行里顶格的公司名（中标通知书一般第一行就是中标单位）
+    for line in t.splitlines()[:8]:
+        s = line.strip().strip("：:").strip()
+        m = re.match(r"^([\u4e00-\u9fa5A-Za-z0-9（）()]{4,30}"
+                     r"(?:有限公司|有限责任公司|公司|集团|中心|厂|合作社|事务所))$", s)
+        if m:
+            res["contractor"] = m.group(1)
+            break
+
+    # 金额：含税合计优先，其次中标价/含税/金额
+    for pat in (r"含税合计[^\d]{0,10}([\d,，]+(?:\.\d+)?)",
+                r"中标价[^\d]{0,10}([\d,，]+(?:\.\d+)?)",
+                r"含税[^\d]{0,8}([\d,，]+(?:\.\d+)?)元",
+                r"金额[^\d]{0,10}([\d,，]+(?:\.\d+)?)元"):
+        m = re.search(pat, flat)
+        if m:
+            try:
+                res["amount"] = float(m.group(1).replace(",", "").replace("，", ""))
+                if "万" in flat[m.end():m.end() + 2]:
+                    res["amount"] *= 10000
+                break
+            except ValueError:
+                pass
+    if not res["amount"]:
+        for pat in AWARD_AMOUNT_PATTERNS:
+            m = re.search(pat, t)
+            if m:
+                v = _num(m.group(1))
+                if v:
+                    res["amount"] = v
+                    break
+
+    # 税率
+    m = re.search(r"税率[^\d]{0,4}(\d+(?:\.\d+)?)\s*[%％]", flat)
+    if m:
+        res["tax"] = m.group(1)
+
+    # 工期/服务周期
+    m = re.search(r"(?:服务周期|施工工期|供货周期|养护周期)[：:]?([^\n。]{2,40})", t)
+    if m:
+        res["duration"] = m.group(1).strip().lstrip("：: 　")
+
+    # 单位兜底：找抬头“某某公司：”
+    if not res["contractor"]:
+        for line in t.splitlines()[:15]:
+            m = AWARD_ADDRESSEE.match(line)
+            if m:
+                name = _clean_company(m.group(1))
+                if name and not any(bad in name for bad in _NOT_A_NAME):
+                    res["contractor"] = name
+                    break
+    for pat in AWARD_UNIT_PATTERNS:
+        if res["contractor"]:
+            break
+        m = re.search(pat, t)
+        if m:
+            name = _clean_company(m.group(1))
+            if len(name) >= 4 and not any(bad in name for bad in _NOT_A_NAME):
+                res["contractor"] = name
+
+    m = AWARD_DATE.search(flat)
+    if m:
+        from datetime import date as _date
+        try:
+            res["date"] = _date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+    return res
+
+
+# --------------------------------------------------------------------------
+# 主入口
+# --------------------------------------------------------------------------
+def read_price_file(path):
+    """读核算部给的综合单价文件。返回 (行列表, 合计, 说明, 类型, 文本)"""
+    kind, text, tables = read_any(path)
+    if kind == "image" and not text:
+        return [], None, "图片没能识别出文字（检查系统中文 OCR 语言包）", kind, ""
+
+    rows, how = parse_price_table(tables)
+    if not rows:
+        rows = parse_price_text(despace_cjk(text))
+        how = "按文本行认的" if rows else ""
+
+    total = total_from_text(text)
+    if total is None:
+        total = total_from_tables(tables)
+    if total is None and rows:
+        s = 0.0
+        for r in rows:
+            q = float(r.get("qty") or 0)
+            p = float(r.get("price") or 0)
+            s += q * p
+        total = round(s, 2) if s else None
+
+    label = {"pdf-ocr": "PDF扫描件OCR", "image-ocr": "图片OCR"}.get(kind, kind.upper())
+    if rows:
+        how = f"{label} · {how}：认出 {len(rows)} 行"
+    else:
+        how = f"{label} 里没认出表格行"
+    return rows, total, how, kind, text
+
+
+def classify(path):
+    """猜这个文件是什么：list / price / award。返回 (类型, 依据)。"""
+    name = os.path.basename(path or "")
+    for kind, words in (("award", ("中标", "通知书", "成交")),
+                        ("price", ("单价", "报价", "核算", "成本", "结算")),
+                        ("list", ("清单", "工程量", "需求单"))):
+        if any(w in name for w in words):
+            return kind, "按文件名判断"
+    kind, text, tables = read_any(path)
+    t = text or ""
+    t = despace_cjk(t)
+    if any(w in t for w in ("中标通知书", "中标人", "中标单位", "成交通知书", "成交人")):
+        return "award", "按内容判断"
+    if tables:
+        rows, _ = parse_price_table(tables)
+        if rows and any((r.get("price") or 0) > 0 for r in rows):
+            return "price", "按内容判断"
+        if rows:
+            return "list", "按内容判断"
+    if any(w in t for w in ("单价", "报价", "核算")):
+        return "price", "按内容判断"
+    if t.strip():
+        return "list", "按内容判断"
+    return "unknown", "认不出来"
+
+
+def read_award_file(path):
+    """读中标通知书。返回 (dict, 说明, 类型, 文本)"""
+    kind, text, tables = read_any(path)
+    if not text and tables:
+        text = "\n".join(" ".join(r) for tb in tables for r in tb)
+    if kind == "image" and not text:
+        return {"contractor": "", "amount": None, "date": None}, \
+               "图片没能识别出文字（检查系统中文 OCR 语言包）", kind, ""
+    res = parse_award(text)
+    got = []
+    if res["contractor"]:
+        got.append("中标单位")
+    if res["amount"]:
+        got.append("中标价")
+    if res["date"]:
+        got.append("日期")
+    label = {"pdf-ocr": "PDF扫描件OCR", "image-ocr": "图片OCR"}.get(kind, kind.upper())
+    how = f"{label}：" + ("认出 " + "、".join(got) if got else "没认出内容")
+    return res, how, kind, text
+
+# --------------------------------------------------------------------------
+# 解析：工程施工费用核算表（扫描件 OCR 出来的一堆字）
+# --------------------------------------------------------------------------
+def _fix_paren_dash(s):
+    """括号里地名之间的“一/—/–”统一成半角 -，如（振华桥一京津高速）→（振华桥-京津高速）。"""
+    def fix(m):
+        inner = m.group(1)
+        if re.match(r"^(第|统一|唯一|十一|二十|一|二)", inner):
+            return "（" + inner + "）"
+        inner = re.sub(r"(?<=[\u4e00-\u9fa5])\s*[一—–－]\s*(?=[\u4e00-\u9fa5])", "-", inner)
+        return "（" + inner + "）"
+    s = re.sub(r"（([^（）]{2,40})）", fix, s)
+    s = re.sub(r"\(([^()]{2,40})\)", lambda m: "(" + re.sub(
+        r"(?<=[\u4e00-\u9fa5])\s*[一—–－]\s*(?=[\u4e00-\u9fa5])", "-", m.group(1)) + ")", s)
+    return s
+
+
+def _clean_ocr(s):
+    s = s or ""
+    for a, b in (("《匚", "工"), ("匚", "工"), ("㈠", "一"),
+                 ("〔", "（"), ("〕", "）"), ("丨", "工")):
+        s = s.replace(a, b)
+    return _fix_paren_dash(s)
+
+
+def _strip_lead(s):
+    """去掉行首的“一、”“1.”这类序号（只在后面紧跟年份时才去）。"""
+    s = (s or "").strip()
+    for _ in range(3):
+        m = re.match(r"^(?:[一二三四五六七八九十]+|\d+)[、.．)）]?\s*[-—–－]?\s*(20\d{2}年.*)$", s)
+        if m:
+            s = m.group(1)
+            continue
+        break
+    return s
+
+
+def extract_cost_sheet_info(text):
+    """从核算表里抠出三层信息：
+        parent  —— 工程名称（大项目），如“景观河道绿化养管及水面保洁项目”
+        project —— 施工内容（项目全称），如“2026年北运河（…）监控排查服务”
+        content —— 详细工作内容，即“含……安措费”那一整句
+    """
+    t = _clean_ocr(despace_cjk(text or ""))
+    info = {"parent": "", "project": "", "content": ""}
+    lines = [x.strip() for x in t.splitlines() if x.strip()]
+
+    # 1) 大项目：第一条以“项目”结尾、且不是“核算表/费用”的行
+    parent_idx = -1
+    for i, ln in enumerate(lines[:12]):
+        ln2 = re.sub(r"\s+", "", ln)
+        if "核算表" in ln2 or "费用" in ln2:
+            continue
+        ln2 = re.sub(r"^(工程名称|项目名称|工程)[：:]", "", ln2)
+        if len(ln2) >= 6 and ln2.endswith("项目"):
+            info["parent"] = ln2
+            parent_idx = i
+            break
+    if not info["parent"]:
+        m = re.search(r"([\u4e00-\u9fa5（）()]{5,40}?项目)", t)
+        if m and "核算表" not in m.group(1):
+            info["parent"] = re.sub(r"\s+", "", m.group(1))
+
+    # 2) 施工内容（短行）：挨着大项目后面那条，通常以年份开头
+    if parent_idx >= 0:
+        for ln in lines[parent_idx + 1: parent_idx + 4]:
+            ln2 = _strip_lead(re.sub(r"\s+", "", ln))
+            if re.match(r"^20\d{2}年", ln2) and len(ln2) >= 8:
+                info["project"] = ln2
+                break
+    if not info["project"]:
+        m = re.search(r"(20\d{2}年[\u4e00-\u9fa5（）()A-Za-z0-9\-—－]{4,60}?(?:服务|维修|工程|采购|施工))", t)
+        if m:
+            info["project"] = re.sub(r"\s+", "", m.group(1))
+
+    # 3) 详细工作内容：从“含”到“安措费”
+    flat = t.replace("\n", "")
+    m = re.search(r"含(?!税).{4,300}?(?:安措费|安全文明施工费|安全措施费|全部工作内容)", flat)
+    if m:
+        s = re.sub(r"\s+", "", m.group(0))
+        for junk in ("《", "》", "〈", "〉"):
+            s = s.replace(junk, "")
+        info["content"] = s
+
+    # 金额：优先“：17750元”，其次“合计…元”
+    # 金额优先级：含税合计 > 含税金额/总价 > 核算金额 > 合计；
+    # 明确排除“不含税”“税额”“安措费”这类干扰项
+    def _amt(pat):
+        mm = re.search(pat, t)
+        if not mm:
+            return None
+        try:
+            return float(mm.group(1).replace(",", "").replace("，", ""))
+        except ValueError:
+            return None
+
+    m = None
+    for pat in (r"含\s*税\s*合\s*计[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
+                r"含\s*税\s*(?:总价|金额|价)[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
+                r"(?<!不)合\s*税\s*总\s*价[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
+                r"核\s*算\s*金\s*额[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
+                r"总\s*金\s*额[^\d]{0,12}([\d,，]+(?:\.\d+)?)"):
+        v = _amt(pat)
+        if v:
+            m = (pat, v)
+            break
+    if not m:
+        v = _amt(r"[：:]\s*([\d,，]+(?:\.\d+)?)\s*元")
+        if v:
+            m = ("", v)
+    if not m:
+        mm = re.search(r"合\s*计[^\d]{0,8}([\d,，]+(?:\.\d+)?)", t)
+        m = (mm.group(1), None) if mm else None
+    if m:
+        v = m[1] if isinstance(m, tuple) and len(m) == 2 else None
+        if v is None:
+            try:
+                v = float(str(m.group(1) if hasattr(m, "group") else m[0])
+                          .replace(",", "").replace("，", ""))
+            except Exception:
+                v = None
+        if v:
+            info["amount"] = v
+
+    # 税率：如“税率6%”“税率：6％”
+    m = re.search(r"税\s*率[^\d]{0,6}(\d+(?:\.\d+)?)\s*[%％]", t)
+    if m:
+        info["tax"] = m.group(1)
+    return info
+
+====================================================================
+### core/ocr.py   （282 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""OCR：调用 Windows 自带的识别引擎（Windows.Media.Ocr），不需要额外装什么。
+
+做法是用一段内嵌的 PowerShell 脚本，把图片丢给系统 OCR，拿回“每行文字 +
+每个词的坐标”，再用坐标把表格还原成行列。
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+PS_SCRIPT = r"""
+param([Parameter(Mandatory=$true)][string]$Path, [string]$Lang = "")
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+function Emit($obj) { [Console]::Out.Write(($obj | ConvertTo-Json -Depth 6 -Compress)) }
+try {
+    if (-not (Test-Path -LiteralPath $Path)) { Emit @{ ok = $false; error = "文件不存在" }; exit }
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
+    $null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType=WindowsRuntime]
+    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    if (-not $asTask) { Emit @{ ok = $false; error = "系统不支持 WinRT 异步调用" }; exit }
+    function Await($op, $type) {
+        $t = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+        $t.Wait(-1) | Out-Null
+        $t.Result
+    }
+    $engine = $null
+    if ($Lang) {
+        try {
+            $language = New-Object Windows.Globalization.Language($Lang)
+            $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+        } catch { $engine = $null }
+    }
+    if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+    if (-not $engine) {
+        Emit @{ ok = $false; error = "系统没有可用的 OCR 语言（请在 设置-时间和语言-语言 里安装中文）" }
+        exit
+    }
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Path)) ([Windows.Storage.StorageFile])
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $lines = New-Object System.Collections.ArrayList
+    $words = New-Object System.Collections.ArrayList
+    foreach ($line in $result.Lines) {
+        [void]$lines.Add($line.Text)
+        foreach ($word in $line.Words) {
+            $r = $word.BoundingRect
+            [void]$words.Add(@{ t = $word.Text; x = [int]$r.X; y = [int]$r.Y; w = [int]$r.Width; h = [int]$r.Height })
+        }
+    }
+    Emit @{ ok = $true; lang = $engine.RecognizerLanguage.LanguageTag; lines = @($lines); words = @($words) }
+} catch {
+    Emit @{ ok = $false; error = $_.Exception.Message }
+}
+"""
+
+_SCRIPT_PATH = None
+
+
+def _script_path():
+    global _SCRIPT_PATH
+    if _SCRIPT_PATH and os.path.exists(_SCRIPT_PATH):
+        return _SCRIPT_PATH
+    d = os.path.join(tempfile.gettempdir(), "shuiwu_ocr")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "ocr.ps1")
+    # PowerShell 5.1 认 BOM，必须用 utf-8-sig 写
+    with open(p, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(PS_SCRIPT)
+    _SCRIPT_PATH = p
+    return p
+
+
+def _ps_exe():
+    for name in ("powershell.exe", "pwsh.exe"):
+        try:
+            import shutil
+            found = shutil.which(name)
+            if found:
+                return found
+        except Exception:
+            pass
+    return None
+
+
+def available():
+    return _ps_exe() is not None
+
+
+def ocr_image(path, timeout=150):
+    """识别一张图片。返回 {ok, lines, words, error}"""
+    ps = _ps_exe()
+    if not ps:
+        return {"ok": False, "error": "找不到 PowerShell，无法调用系统 OCR", "lines": [], "words": []}
+    cmd = [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+           "-File", _script_path(), "-Path", os.path.abspath(path)]
+    flags = 0
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "识别超时", "lines": [], "words": []}
+    out = (r.stdout or b"").decode("utf-8", errors="replace").strip()
+    if not out:
+        err = (r.stderr or b"").decode("utf-8", errors="replace").strip()
+        return {"ok": False, "error": "OCR 没返回结果：" + err[:200], "lines": [], "words": []}
+    start = out.find("{")
+    try:
+        data = json.loads(out[start:])
+    except Exception:
+        return {"ok": False, "error": "OCR 返回格式异常", "lines": [], "words": []}
+    data.setdefault("lines", [])
+    data.setdefault("words", [])
+    return data
+
+
+# --------------------------------------------------------------------------
+# 图片预处理：太小的放大，识别准很多
+# --------------------------------------------------------------------------
+def prepare_image(path, min_width=1600, max_side=4000):
+    """返回适合 OCR 的图片路径（必要时放大）。失败就返回原路径。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return path
+    try:
+        im = Image.open(path)
+        w, h = im.size
+        if w >= min_width and max(w, h) <= max_side:
+            return path
+        scale = min(min_width / max(w, 1), max_side / max(w, h, 1))
+        if scale <= 1:
+            return path
+        im2 = im.convert("RGB").resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        d = os.path.join(tempfile.gettempdir(), "shuiwu_ocr")
+        os.makedirs(d, exist_ok=True)
+        out = os.path.join(d, "big_" + os.path.basename(path).rsplit(".", 1)[0] + ".png")
+        im2.save(out)
+        return out
+    except Exception:
+        return path
+
+
+# --------------------------------------------------------------------------
+# 用词坐标把表格还原成行列
+# --------------------------------------------------------------------------
+def words_to_lines(words, y_tol_ratio=0.6):
+    """按纵坐标分行，行内按横坐标排序。返回 [[word,...], ...]"""
+    if not words:
+        return []
+    hs = [max(1, int(wd.get("h") or 10)) for wd in words]
+    y_tol = max(6, int(sum(hs) / len(hs) * y_tol_ratio))
+    items = sorted(words, key=lambda wd: (wd.get("y", 0), wd.get("x", 0)))
+    lines, cur, cur_y = [], [], None
+    for wd in items:
+        y = wd.get("y", 0)
+        if cur_y is None or abs(y - cur_y) <= y_tol:
+            cur.append(wd)
+            cur_y = y if cur_y is None else (cur_y + y) / 2
+        else:
+            lines.append(cur)
+            cur, cur_y = [wd], y
+    if cur:
+        lines.append(cur)
+    for ln in lines:
+        ln.sort(key=lambda wd: wd.get("x", 0))
+    return lines
+
+
+def lines_to_text(lines, joiner=""):
+    return "\n".join(joiner.join(wd.get("t", "") for wd in ln) for ln in lines)
+
+
+def _group_header_columns(header):
+    """表头常被识别成一个个单字，按间距把属于同一列的字合起来。"""
+    if not header:
+        return []
+    ws = [max(1, int(wd.get("w") or 10)) for wd in header]
+    ws_sorted = sorted(ws)
+    char_w = ws_sorted[len(ws_sorted) // 2]
+    thr = max(6, char_w * 0.8)
+
+    groups = [[header[0]]]
+    for wd in header[1:]:
+        prev = groups[-1][-1]
+        gap = wd.get("x", 0) - (prev.get("x", 0) + prev.get("w", 0))
+        if gap <= thr:
+            groups[-1].append(wd)
+        else:
+            groups.append([wd])
+    return groups
+
+
+def _group_center(g):
+    x0 = min(w.get("x", 0) for w in g)
+    x1 = max(w.get("x", 0) + w.get("w", 0) for w in g)
+    return (x0 + x1) / 2
+
+
+def reconstruct_table(words, min_cols=3, max_cols=14):
+    """把 OCR 的词按坐标还原成二维表格（首行当表头）。"""
+    lines = words_to_lines(words)
+    if len(lines) < 2:
+        return []
+
+    header_idx = None
+    for i, ln in enumerate(lines[:8]):
+        txt = "".join(wd.get("t", "") for wd in ln)
+        hits = sum(1 for k in ("序号", "名称", "材料", "单位", "数量", "单价", "金额",
+                               "规格", "型号", "备注", "项目", "类别") if k in txt)
+        if hits >= 2:
+            header_idx = i
+            break
+    if header_idx is None:
+        return []
+
+    groups = _group_header_columns(lines[header_idx])
+    if not (min_cols <= len(groups) <= max_cols):
+        return []
+    centers = [_group_center(g) for g in groups]
+    ncols = len(groups)
+
+    def col_of(wd):
+        cx = wd.get("x", 0) + wd.get("w", 0) / 2
+        best, bestd = 0, None
+        for i, c in enumerate(centers):
+            d = abs(cx - c)
+            if bestd is None or d < bestd:
+                best, bestd = i, d
+        return best
+
+    def row_cells(ln):
+        cells = [""] * ncols
+        for wd in ln:
+            cells[col_of(wd)] += wd.get("t", "")
+        return cells
+
+    rows = [["".join(wd.get("t", "") for wd in g) for g in groups]]
+    for ln in lines[header_idx + 1:]:
+        rows.append(row_cells(ln))
+
+    cleaned = [r for r in rows if any(c.strip() for c in r)]
+    return cleaned if len(cleaned) >= 2 else []
+
+def ocr_image_auto(path, min_words=20):
+    """扫描件可能是横着/倒着存的，自动转正后再认。"""
+    d = ocr_image(path)
+    if len(d.get("words") or []) >= min_words:
+        return d
+    try:
+        from PIL import Image
+        base = Image.open(path).convert("RGB")
+    except Exception:
+        return d
+    best = d
+    for rot in (90, 270, 180):
+        tmp = ""
+        try:
+            tmp = path + ".rot%d.png" % rot
+            base.rotate(-rot, expand=True).save(tmp)
+            d2 = ocr_image(tmp)
+            if len(d2.get("words") or []) > len(best.get("words") or []):
+                d2["rotated"] = rot
+                best = d2
+        except Exception:
+            pass
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+    return best
+
+====================================================================
+### core/docxfiller.py   （396 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""docx 模板填充引擎。
+
+要点：
+1. Word 常把一句话拆成多个 run，替换必须跨 run 进行，并保留第一个 run 的格式；
+2. 原文里的空白（半角/全角/多个）很随意，因此替换支持“空白宽松匹配”：
+   规则里的空白当作 \\s* 处理，避免因为多打了一个空格就漏替换。
+"""
+import copy
+import os
+import re
+import shutil
+import zipfile
+
+from docx import Document
+from docx.oxml.ns import qn
+
+TOKEN_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+_WS_RUN = re.compile(r"([ \u3000\t\r\n]+)")
+
+
+def _set_t(t_el, text):
+    t_el.text = text
+    if text != text.strip():
+        t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    elif t_el.get("{http://www.w3.org/XML/1998/namespace}space") is not None:
+        del t_el.attrib["{http://www.w3.org/XML/1998/namespace}space"]
+
+
+def _owner_p(t_el):
+    node = t_el.getparent()
+    while node is not None and node.tag != qn("w:p"):
+        node = node.getparent()
+    return node
+
+
+def _t_children(p_el):
+    return [t for t in p_el.iter(qn("w:t")) if _owner_p(t) is p_el]
+
+
+def _iter_paragraph_elements(container):
+    for p in container.iter(qn("w:p")):
+        yield p
+
+
+def _flex_pattern(s):
+    out = []
+    for tk in _WS_RUN.split(s):
+        if not tk:
+            continue
+        if tk.strip() == "":
+            out.append(r"\s*")
+        else:
+            out.append(re.escape(tk))
+    pat = "".join(out)
+    # 占位符花括号前后允许随意空格：{{ 工程名称 }}
+    pat = pat.replace(r"\{\{", r"\{\{\s*", 1)
+    if pat.endswith(r"\}\}"):
+        pat = pat[:-4] + r"\s*\}\}"
+    return pat
+
+
+def _apply_span(ts, texts, starts, s, e, new):
+    """把拼接文本中的 [s, e) 换成 new，保持 run 结构。"""
+    si = max(j for j in range(len(starts)) if starts[j] <= s)
+    ej = max(j for j in range(len(starts)) if starts[j] < e)
+    if si == ej:
+        off = s - starts[si]
+        texts[si] = texts[si][:off] + new + texts[si][off + (e - s):]
+    else:
+        texts[si] = texts[si][: s - starts[si]] + new
+        for j in range(si + 1, ej):
+            texts[j] = ""
+        texts[ej] = texts[ej][e - starts[ej]:]
+    for t, tx in zip(ts, texts):
+        if (t.text or "") != tx:
+            _set_t(t, tx)
+
+
+def replace_in_paragraph(p_el, mapping, flexible=True, max_rounds=60):
+    """在单个段落 XML 内做替换。mapping: {old_text: new_text}。"""
+    if not mapping:
+        return 0
+    keys = sorted(mapping.keys(), key=len, reverse=True)
+    if flexible:
+        patterns = [(k, re.compile(_flex_pattern(k))) for k in keys]
+    else:
+        patterns = [(k, None) for k in keys]
+    count = 0
+    for _ in range(max_rounds):
+        ts = _t_children(p_el)
+        if not ts:
+            return count
+        texts = [t.text or "" for t in ts]
+        starts, pos = [], 0
+        for tx in texts:
+            starts.append(pos)
+            pos += len(tx)
+        full = "".join(texts)
+        hit = None
+        for k, pat in patterns:
+            if pat is None:
+                i = full.find(k)
+                if i != -1:
+                    hit = (k, i, i + len(k))
+                    break
+            else:
+                m = pat.search(full)
+                if m:
+                    hit = (k, m.start(), m.end())
+                    break
+        if hit is None:
+            return count
+        k, s, e = hit
+        if s == e:  # 空匹配，跳过防止死循环
+            return count
+        _apply_span(ts, texts, starts, s, e, str(mapping[k]))
+        count += 1
+    return count
+
+
+def set_paragraph_text(p_el, text):
+    ts = _t_children(p_el)
+    if not ts:
+        return
+    _set_t(ts[0], text)
+    for t in ts[1:]:
+        _set_t(t, "")
+
+
+def make_run(text, rpr_source=None, like_run=None):
+    """造一个新 run：文字为 text，字符格式取自 rpr_source（或复制 like_run）。"""
+    from docx.oxml import OxmlElement
+
+    r = OxmlElement("w:r")
+    src_rpr = None
+    if rpr_source is not None:
+        src_rpr = rpr_source.find(qn("w:rPr"))
+    elif like_run is not None:
+        src_rpr = like_run.find(qn("w:rPr"))
+    if src_rpr is not None:
+        r.append(copy.deepcopy(src_rpr))
+    t = OxmlElement("w:t")
+    t.text = text
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    r.append(t)
+    return r
+
+
+def insert_run_at(p_el, pos, text, rpr_source=None):
+    """在段落第 pos 个字符处插入一个新 run（保留原 run 的文字，只是切开）。
+
+    rpr_source：格式模板 run（元素）。下划线、字体、字号都跟着它走。
+    """
+    ts = _t_children(p_el)
+    if not ts:
+        return False
+    texts = [t.text or "" for t in ts]
+    starts, acc = [], 0
+    for tx in texts:
+        starts.append(acc)
+        acc += len(tx)
+    si = max(j for j in range(len(starts)) if starts[j] <= pos)
+    t_el = ts[si]
+    r_el = t_el.getparent()
+    off = pos - starts[si]
+    original = texts[si]
+
+    _set_t(t_el, original[:off])
+    new_r = make_run(text, rpr_source=rpr_source, like_run=r_el)
+    rest = original[off:]
+    if rest:
+        tail_r = make_run(rest, like_run=r_el)
+        r_el.addnext(tail_r)
+        r_el.addnext(new_r)
+    else:
+        r_el.addnext(new_r)
+    return True
+
+
+def _containers(doc):
+    yield doc.element.body
+    for section in doc.sections:
+        for part in (section.header, section.footer,
+                     section.first_page_header, section.first_page_footer,
+                     section.even_page_header, section.even_page_footer):
+            try:
+                if part is not None and not part.is_linked_to_previous:
+                    yield part._element
+            except Exception:
+                continue
+
+
+def accept_tracked_changes(doc):
+    """接受全部修订（把 w:ins 的内容保留、w:del 的内容删掉、格式修订清除）。
+
+    参考文件里常有未接受的修订，若不清掉，生成的文件在 Word/WPS 里会显示修订痕迹。
+    返回处理的修订数量。
+    """
+    n = 0
+    roots = list(_containers(doc))
+    for root in roots:
+        for tag in ("w:del", "w:moveFrom"):
+            for el in list(root.iter(qn(tag))):
+                if el.getparent() is not None:
+                    el.getparent().remove(el)
+                    n += 1
+        for tag in ("w:ins", "w:moveTo"):
+            for el in list(root.iter(qn(tag))):
+                parent = el.getparent()
+                if parent is None:
+                    continue
+                idx = list(parent).index(el)
+                for child in list(el):
+                    parent.insert(idx, child)
+                    idx += 1
+                parent.remove(el)
+                n += 1
+        for tag in ("w:rPrChange", "w:pPrChange", "w:tblPrChange", "w:trPrChange",
+                    "w:tcPrChange", "w:sectPrChange", "w:numberingChange"):
+            for el in list(root.iter(qn(tag))):
+                if el.getparent() is not None:
+                    el.getparent().remove(el)
+                    n += 1
+    return n
+
+
+def replace_in_doc(doc, mapping, flexible=True):
+    total = 0
+    if not mapping:
+        return total
+    for root in _containers(doc):
+        for p_el in _iter_paragraph_elements(root):
+            total += replace_in_paragraph(p_el, mapping, flexible=flexible)
+    return total
+
+
+def _clear_missing_tokens(doc, values):
+    for root in _containers(doc):
+        for p_el in _iter_paragraph_elements(root):
+            ts = _t_children(p_el)
+            if not ts:
+                continue
+            full = "".join(t.text or "" for t in ts)
+            if "{{" not in full:
+                continue
+            for m in sorted(set(TOKEN_RE.findall(full)), key=len, reverse=True):
+                if m not in values:
+                    # 连花括号一起清掉，避免留下 {{}}
+                    replace_in_paragraph(p_el, {"{{%s}}" % m: ""}, flexible=True)
+
+
+def token_values(values):
+    return {f"{{{{{k}}}}}": str(v) for k, v in values.items() if v is not None}
+
+
+TAXPAYER_CHOICES = ["一般纳税人", "小规模纳税人", "其他"]
+
+
+def apply_taxpayer_boxes(doc, choice):
+    """把合同里"一般纳税人□ 小规模纳税人□ 其他□"的方框按选择打勾。
+
+    这些框是 Wingdings 符号：00FE=☑ 00A8=☐。
+    """
+    if choice not in TAXPAYER_CHOICES:
+        return 0
+    idx = TAXPAYER_CHOICES.index(choice)
+    n = 0
+    for root in _containers(doc):
+        for p_el in _iter_paragraph_elements(root):
+            ts = _t_children(p_el)
+            if not ts:
+                continue
+            full = "".join(t.text or "" for t in ts)
+            if "一般纳税人" not in full or "小规模纳税人" not in full:
+                continue
+            syms = p_el.findall(".//" + qn("w:sym"))
+            if len(syms) < 3:
+                continue
+            for i, sym in enumerate(syms[:3]):
+                sym.set(qn("w:font"), "Wingdings")
+                sym.set(qn("w:char"), "00FE" if i == idx else "00A8")
+            n += 1
+    return n
+
+def fill_docx(src, dst, values, tables=None, taxpayer=None):
+    """按 {{TOKEN}} 填充；tables 可按需重建表格。"""
+    doc = Document(src)
+    accept_tracked_changes(doc)
+    _clear_missing_tokens(doc, values)
+    replace_in_doc(doc, token_values(values), flexible=True)
+    if taxpayer:
+        apply_taxpayer_boxes(doc, taxpayer)
+    if tables:
+        for idx, spec in tables.items():
+            try:
+                tbl = doc.tables[idx]
+            except IndexError:
+                continue
+            fill_table_rows(tbl, spec.get("rows") or [],
+                            header_rows=spec.get("header_rows", 1))
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    doc.save(dst)
+    return dst
+
+
+def tokenize_docx(src, dst, mapping):
+    """把具体文字换成 {{TOKEN}}，用于制作模板。mapping: {old_text: token}"""
+    doc = Document(src)
+    changed = accept_tracked_changes(doc)
+    if changed:
+        print(f"      （已接受 {changed} 处修订痕迹）")
+    n = replace_in_doc(doc, mapping, flexible=True)
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    doc.save(dst)
+    return n
+
+
+def set_cell_text(cell, text):
+    """改单元格文字但保留第一个 run 的格式。"""
+    paras = cell.paragraphs
+    if not paras:
+        cell.text = str(text)
+        return
+    p = paras[0]
+    runs = p.runs
+    text = str(text)
+    if not runs:
+        p.add_run(text)
+    else:
+        runs[0].text = text
+        for r in runs[1:]:
+            r._element.getparent().remove(r._element)
+    for extra in paras[1:]:
+        extra._element.getparent().remove(extra._element)
+
+
+def fill_table_rows(table, rows_data, header_rows=1):
+    """保留表头，用 rows_data（二维列表）重建数据行，克隆首行数据行的格式。"""
+    tbl = table._tbl
+    trs = tbl.findall(qn("w:tr"))
+    if not trs:
+        return 0
+    tpl_index = header_rows if len(trs) > header_rows else len(trs) - 1
+    template_tr = trs[tpl_index]
+    for tr in trs[header_rows:]:
+        tbl.remove(tr)
+    ncols = len(table.columns)
+    for values in rows_data:
+        new_tr = copy.deepcopy(template_tr)
+        for tc in new_tr.findall(qn("w:tc")):
+            tc_pr = tc.find(qn("w:tcPr"))
+            if tc_pr is not None:
+                for tag in ("w:gridSpan", "w:vMerge"):
+                    el = tc_pr.find(qn(tag))
+                    if el is not None:
+                        tc_pr.remove(el)
+        tbl.append(new_tr)
+        row = table.rows[-1]
+        cells = row.cells
+        for i in range(min(ncols, len(cells))):
+            set_cell_text(cells[i], values[i] if i < len(values) else "")
+    return len(rows_data)
+
+
+def dump_text(path):
+    """调试用：导出段落与表格文字。"""
+    doc = Document(path)
+    out = []
+    for p in doc.paragraphs:
+        if p.text.strip():
+            out.append(p.text)
+    for t in doc.tables:
+        for row in t.rows:
+            seen = set()
+            for c in row.cells:
+                if id(c._tc) in seen:
+                    continue
+                seen.add(id(c._tc))
+                if c.text.strip():
+                    out.append(c.text)
+    return out
+
+
+def docx_has_macros(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            return any(n.endswith("vbaProject.bin") for n in z.namelist())
+    except Exception:
+        return False
+
+
+def copy_file(src, dst):
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    shutil.copyfile(src, dst)
+
+====================================================================
+### core/xlsxfiller.py   （101 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""xlsx 模板填充：合同用章申请、后附清单（工程量/单价表）。"""
+import copy
+import os
+
+from openpyxl import load_workbook
+
+
+def fill_cells(src, dst, cell_values, sheet_title=None):
+    """直接给单元格赋值；cell_values: {'Sheet1!C3': 'xxx', ...} 或 {'C3': ...}（默认活动表）"""
+    wb = load_workbook(src)
+    for key, val in cell_values.items():
+        if "!" in key:
+            sheet, addr = key.split("!", 1)
+            ws = wb[sheet]
+        else:
+            ws = wb.active
+            addr = key
+        ws[addr] = val
+    if sheet_title:
+        wb.active.title = sheet_title
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    wb.save(dst)
+    return dst
+
+
+def _snapshot_row(ws, row, max_col):
+    styles = {}
+    for col in range(1, max_col + 1):
+        c = ws.cell(row=row, column=col)
+        styles[col] = copy.copy(c._style)
+    height = ws.row_dimensions[row].height
+    return styles, height
+
+
+def _apply_row(ws, row, styles, height, values, max_col):
+    for col in range(1, max_col + 1):
+        c = ws.cell(row=row, column=col)
+        c._style = copy.copy(styles[col])
+        c.value = values.get(col)
+    if height:
+        ws.row_dimensions[row].height = height
+
+
+def fill_price_table(src, dst, title, sheet_name, items, total_label="合计"):
+    """items: [{'no','name','model','unit','qty','note','price','amount'}]
+
+    模板约定：第 1 行标题、第 2 行“附件一：”、第 3 行表头、第 4 行起数据，
+    有单价列时最后一行是合计行（第 7 行）。
+    """
+    wb = load_workbook(src)
+    ws = wb.active
+    ws.title = sheet_name[:31]
+
+    max_col = ws.max_column if ws.max_column >= 6 else 6
+    has_price = max_col >= 8
+
+    data_styles, data_h = _snapshot_row(ws, 4, max_col)
+    total_styles, total_h = (None, None)
+    total_row_tpl = None
+    for r in range(4, ws.max_row + 1):
+        if str(ws.cell(row=r, column=2).value or "").strip() == total_label:
+            total_row_tpl = r
+            total_styles, total_h = _snapshot_row(ws, r, max_col)
+            break
+
+    ws["A1"] = title
+
+    # 清空模板数据区
+    if ws.max_row >= 4:
+        ws.delete_rows(4, ws.max_row - 3)
+
+    row = 4
+    total = 0
+    for it in items:
+        vals = {
+            1: it.get("no"),
+            2: it.get("name"),
+            3: it.get("model"),
+            4: it.get("unit"),
+            5: it.get("qty"),
+            6: it.get("note"),
+        }
+        if has_price:
+            vals[7] = it.get("price")
+            vals[8] = it.get("amount")
+            try:
+                total += float(it.get("amount") or 0)
+            except (TypeError, ValueError):
+                pass
+        _apply_row(ws, row, data_styles, data_h, vals, max_col)
+        row += 1
+
+    if has_price and total_styles is not None:
+        vals = {2: total_label, 8: round(total, 2)}
+        _apply_row(ws, row, total_styles, total_h, vals, max_col)
+
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    wb.save(dst)
+    return round(total, 2)
+
+====================================================================
+### core/generator.py   （211 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""按步骤生成整套文件。"""
+import os
+import re
+import shutil
+from datetime import date
+
+from .docxfiller import copy_file, fill_docx
+from .models import ProjectData, dot_date
+from .paths import tpl_docx, tpl_static, tpl_xlsx
+from .xlsxfiller import fill_cells, fill_price_table
+
+
+def safe_name(s: str) -> str:
+    s = (s or "").strip()
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]', "", s)
+    return s[:120]
+
+
+def ensure_dir(p: str) -> str:
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def _sheet_date(p: ProjectData) -> str:
+    if p.audit_date:
+        return p.audit_date
+    if p.sign_date:
+        return dot_date(p.sign_date)
+    return dot_date(date.today())
+
+
+def project_dir(root: str, p: ProjectData) -> str:
+    name = safe_name(p.folder_name) or safe_name(
+        f"{p.audit_date or dot_date(date.today())}{p.short_name}")
+    return os.path.join(root, name)
+
+
+# --------------------------------------------------------------------------
+# 各类清单（后附清单是合同/承诺书的附件，由你提供的清单转成统一格式）
+# --------------------------------------------------------------------------
+def write_item_list(p: ProjectData, dst: str, with_price: bool) -> str:
+    src = tpl_xlsx("联合承诺后附清单.xlsx" if with_price else "合同与承诺书后附清单.xlsx")
+    return fill_price_table(src, dst, p.project_name, _sheet_date(p),
+                            p.price_rows(), total_label="合计")
+
+
+# --------------------------------------------------------------------------
+# 单份文件
+# --------------------------------------------------------------------------
+def gen_audit(p: ProjectData, out_dir: str) -> str:
+    short = safe_name(p.short_name)
+    dst = os.path.join(out_dir, f"2、核算申请单{short}.docx")
+    fill_docx(tpl_docx("核算申请单.docx"), dst, p.tokens())
+    return os.path.basename(dst)
+
+
+def gen_bid_doc(p: ProjectData, out_dir: str) -> str:
+    short = safe_name(p.short_name)
+    dst = os.path.join(out_dir, f"3、招标任务书-河道养护-{short}.docx")
+    fill_docx(tpl_docx("招标任务书.docx"), dst, p.tokens())
+    return os.path.basename(dst)
+
+
+def contract_filename(p: ProjectData) -> str:
+    return f"{safe_name(p.short_name)}合同.docx"
+
+
+def gen_contract(p: ProjectData, out_dir: str, filename: str = "") -> str:
+    from .library import contract_file_for
+    tpl_name = contract_file_for(p.contract_type)
+    dst = os.path.join(out_dir, safe_name(filename) or contract_filename(p))
+    tables = None
+    if p.contract_type == "材料采购合同":
+        tables = {0: {"header_rows": 1, "rows": p.material_rows()}}
+    fill_docx(tpl_docx(tpl_name), dst, p.tokens(), tables=tables,
+              taxpayer=getattr(p, "taxpayer", ""))
+    return os.path.basename(dst)
+
+
+def gen_commit6(p: ProjectData, out_dir: str) -> str:
+    dst = os.path.join(out_dir, "6、承诺书.docx")
+    fill_docx(tpl_docx("承诺书6.docx"), dst, p.tokens())
+    return os.path.basename(dst)
+
+
+def gen_safety(p: ProjectData, out_dir: str) -> str:
+    dst = os.path.join(out_dir, "7、安全生产责任书.docx")
+    copy_file(tpl_static("安全生产责任书.docx"), dst)
+    return os.path.basename(dst)
+
+
+def gen_commit7(p: ProjectData, out_dir: str) -> str:
+    dst = os.path.join(out_dir, "7、承诺书.docx")
+    fill_docx(tpl_docx("承诺书7.docx"), dst, p.tokens())
+    return os.path.basename(dst)
+
+
+def gen_joint8(p: ProjectData, out_dir: str) -> str:
+    dst = os.path.join(out_dir, "8、联合承诺.docx")
+    fill_docx(tpl_docx("联合承诺8.docx"), dst, p.tokens())
+    return os.path.basename(dst)
+
+
+def gen_supplement(p: ProjectData, out_dir: str) -> str:
+    dst = os.path.join(out_dir, "补充协议.docx")
+    fill_docx(tpl_docx("补充协议.docx"), dst, p.tokens())
+    return os.path.basename(dst)
+
+
+def gen_seal_contract(p: ProjectData, out_dir: str) -> str:
+    dst = os.path.join(out_dir, "景观河道工程维护合同用章申请.xlsx")
+    fill_cells(tpl_xlsx("合同用章申请.xlsx"), dst, p.seal_form_cells())
+    return os.path.basename(dst)
+
+
+def gen_seal_bid(p: ProjectData, out_dir: str) -> str:
+    dst = os.path.join(out_dir, "景观河道招标文件盖章申请.docx")
+    fill_docx(tpl_docx("招标文件盖章申请.docx"), dst, p.tokens())
+    return os.path.basename(dst)
+
+
+def gen_attached_lists(p: ProjectData, out_dir: str):
+    made = []
+    for name, wp in (("合同与承诺书后附清单.xlsx", False),
+                     ("联合承诺后附清单.xlsx", True)):
+        dst = os.path.join(out_dir, name)
+        write_item_list(p, dst, wp)
+        made.append(name)
+    return made
+
+
+def gen_others(p: ProjectData, out_dir: str, items=None) -> list:
+    """按 templates\\others.json 的清单生成“其余文件”。"""
+    from .library import load_others
+
+    items = items if items is not None else load_others()
+    ensure_dir(out_dir)
+    made = []
+    for it in items:
+        if not it.get("on", True):
+            continue
+        name = safe_name(it.get("name") or "")
+        if not name:
+            continue
+        kind = it.get("kind") or "docx"
+        dst = os.path.join(out_dir, name)
+        if kind == "docx":
+            fill_docx(tpl_docx(it["tpl"]), dst, p.tokens(),
+                      taxpayer=getattr(p, "taxpayer", ""))
+        elif kind == "copy":
+            src = tpl_docx(it["tpl"])
+            if not os.path.exists(src):
+                src = tpl_static(it["tpl"])
+            copy_file(src, dst)
+        elif kind == "seal_form":
+            fill_cells(tpl_xlsx(it["tpl"]), dst, p.seal_form_cells())
+        elif kind == "list_noprice":
+            write_item_list(p, dst, False)
+        elif kind == "list_price":
+            write_item_list(p, dst, True)
+        else:
+            continue
+        made.append(name)
+    return made
+
+
+# --------------------------------------------------------------------------
+# 分步 & 全部
+# --------------------------------------------------------------------------
+STEPS = [
+    ("items", "① 工程量清单"),
+    ("audit", "② 核算申请"),
+    ("price", "③ 核算结果"),
+    ("bid", "④ 招标任务书"),
+    ("award", "⑤ 中标结果"),
+    ("contract", "⑥ 合同"),
+    ("rest", "⑦ 其余文件"),
+]
+
+
+def run_step(key: str, p: ProjectData, out_dir: str, extra=None) -> list:
+    extra = extra or {}
+    ensure_dir(out_dir)
+    if key in ("items", "price"):
+        return []          # 清单由你自己做，这里不生成文件
+    if key == "audit":
+        return [] if not p.need_audit else [gen_audit(p, out_dir)]
+    if key == "bid":
+        return [gen_bid_doc(p, out_dir)]
+    if key == "award":
+        return []      # 中标信息已在界面上记住；用章申请统一在第⑦步生成
+    if key == "contract":
+        return [gen_contract(p, out_dir, extra.get("contract_file", ""))]
+    if key == "rest":
+        return gen_others(p, out_dir)
+    return []
+
+
+def generate_all(p: ProjectData, out_dir: str, contract_file: str = "") -> list:
+    ensure_dir(out_dir)
+    made = []
+    if p.need_audit:
+        made.append(gen_audit(p, out_dir))
+    made += [
+        gen_bid_doc(p, out_dir),
+        gen_contract(p, out_dir, contract_file),
+    ]
+    made += gen_others(p, out_dir)
+    return made
+
+====================================================================
+### core/printing.py   （121 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""批量打印：Word / Excel / PDF，按指定份数。"""
+import json
+import os
+import subprocess
+import tempfile
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+PS = r'''
+param([string]$JobsFile)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Continue'
+$jobs = Get-Content -LiteralPath $JobsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+$word = $null
+$excel = $null
+$out = @()
+foreach ($j in $jobs) {
+    $p = $j.path
+    $n = [int]$j.copies
+    $ok = $false
+    $err = ''
+    try {
+        if ($p -match '\.docx?$') {
+            if (-not $word) {
+                $word = New-Object -ComObject Word.Application
+                $word.Visible = $false
+                $word.DisplayAlerts = 0
+            }
+            $doc = $word.Documents.Open($p, $false, $true)
+            for ($i = 0; $i -lt $n; $i++) { $doc.PrintOut() }
+            $doc.Close($false)
+            $ok = $true
+        }
+        elseif ($p -match '\.xlsx?$') {
+            if (-not $excel) {
+                $excel = New-Object -ComObject Excel.Application
+                $excel.Visible = $false
+                $excel.DisplayAlerts = $false
+            }
+            $wb = $excel.Workbooks.Open($p, 0, $true)
+            $ws = $wb.Worksheets.Item(1)
+            try {
+                $ws.PageSetup.Orientation = 2
+                $ws.PageSetup.Zoom = $false
+                $ws.PageSetup.FitToPagesWide = 1
+                $ws.PageSetup.FitToPagesTall = $false
+            } catch {}
+            for ($i = 0; $i -lt $n; $i++) { $ws.PrintOut() }
+            $wb.Close($false)
+            $ok = $true
+        }
+        elseif ($p -match '\.pdf$') {
+            for ($i = 0; $i -lt $n; $i++) { Start-Process -FilePath $p -Verb Print -Wait }
+            $ok = $true
+        }
+        else {
+            $err = '不支持的类型'
+        }
+    }
+    catch {
+        $err = $_.Exception.Message
+    }
+    $out += [pscustomobject]@{ path = $p; ok = $ok; err = $err }
+}
+if ($word) { try { $word.Quit() } catch {} }
+if ($excel) { try { $excel.Quit() } catch {} }
+$out | ConvertTo-Json -Compress
+'''
+
+
+def print_files(jobs, timeout=1800):
+    """jobs = [(路径, 份数), ...]；返回 (成功数, [(路径, 错误), ...])"""
+    jobs = [(os.path.abspath(p), int(n)) for p, n in jobs if os.path.exists(p) and n > 0]
+    if not jobs:
+        return 0, []
+    tmp = tempfile.mkdtemp(prefix="nmprint_")
+    jf = os.path.join(tmp, "jobs.json")
+    ps1 = os.path.join(tmp, "print.ps1")
+    with open(jf, "w", encoding="utf-8") as f:
+        json.dump([{"path": p, "copies": n} for p, n in jobs], f, ensure_ascii=False)
+    with open(ps1, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(PS)
+    try:
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", ps1, "-JobsFile", jf],
+            capture_output=True, text=True, timeout=timeout,
+            creationflags=CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
+        txt = (r.stdout or "").strip().splitlines()
+        data = []
+        for line in txt:
+            line = line.strip()
+            if line.startswith("[") or line.startswith("{"):
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    pass
+        if isinstance(data, dict):
+            data = [data]
+        ok = sum(1 for d in data if d.get("ok"))
+        bad = [(d.get("path"), d.get("err") or "") for d in data if not d.get("ok")]
+        if not data:
+            return 0, [(p, (r.stderr or "打印脚本没有返回结果")[:200]) for p, _ in jobs]
+        return ok, bad
+    except subprocess.TimeoutExpired:
+        return 0, [(p, "打印超时") for p, _ in jobs]
+    except Exception as e:
+        return 0, [(p, str(e)) for p, _ in jobs]
+    finally:
+        for f2 in (jf, ps1):
+            try:
+                os.remove(f2)
+            except Exception:
+                pass
+        try:
+            os.rmdir(tmp)
+        except Exception:
+            pass
+
+====================================================================
+### core/recycle.py   （78 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""把文件夹删到 Windows 回收站（可还原），比直接 rmtree 安全。"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+_SCRIPT = r"""
+param([Parameter(Mandatory=$true)][string]$Path)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+    if (-not (Test-Path -LiteralPath $Path)) { [Console]::Out.Write("NOEXIST"); exit }
+    Add-Type -AssemblyName Microsoft.VisualBasic | Out-Null
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(
+        $Path,
+        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+    [Console]::Out.Write("OK")
+} catch {
+    [Console]::Out.Write("ERR:" + $_.Exception.Message)
+}
+"""
+
+
+def _ps_exe():
+    for name in ("powershell.exe", "pwsh.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def send_to_recycle_bin(path):
+    """返回 (ok, 说明)。成功=已进回收站。"""
+    if not os.path.exists(path):
+        return False, "文件夹不存在"
+    ps = _ps_exe()
+    if not ps:
+        return False, "找不到 PowerShell"
+    d = os.path.join(tempfile.gettempdir(), "shuiwu_recycle")
+    os.makedirs(d, exist_ok=True)
+    script = os.path.join(d, "recycle.ps1")
+    try:
+        with open(script, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(_SCRIPT)
+    except Exception as e:
+        return False, f"写临时脚本失败：{e}"
+    cmd = [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+           "-File", script, "-Path", os.path.abspath(path)]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return False, "删除超时"
+    except Exception as e:
+        return False, str(e)
+    out = (r.stdout or b"").decode("utf-8", errors="replace").strip()
+    if out == "OK":
+        return True, "已移入回收站"
+    if out == "NOEXIST":
+        return False, "文件夹不存在"
+    return False, (out[4:] if out.startswith("ERR:") else out) or "未知错误"
+
+
+def folder_stats(path):
+    """返回 (文件数, 字节数)"""
+    n, total = 0, 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            n += 1
+            try:
+                total += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return n, total
+
+====================================================================
+### core/gitsync.py   （208 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""把工程目录同步到 GitHub（用随软件带的便携版 git，不用装环境）。
+
+安全要点：
+1. Token 不写进 .git/config —— 通过 GIT_ASKPASS 临时脚本提供，只存在于进程环境里；
+2. 不做无条件强推（push -f），推不上去就把错误原样返回；
+3. 拉取前若本地有改动，先导出一份 .patch 备份，再快进合并；
+4. .gitignore 里排除 config.json（里面存着 API Key / Token）和密钥文件。
+
+config.json 里保存：
+    "git_repo":  "https://github.com/用户名/仓库.git",
+    "git_branch": "main",
+    "git_token": "ghp_xxx",
+    "git_dir":   "F:\\deep\\工作\\水务维修养护生成器"
+"""
+import base64
+import os
+import subprocess
+import tempfile
+from datetime import datetime
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+GITIGNORE = """__pycache__/
+*.pyc
+build/
+dist/
+发布/
+示例输出/
+*.log
+*.zip
+*.spec
+config.json
+*.key
+*.pem
+"""
+
+
+def find_git():
+    """优先用随软件带的便携 git，其次系统装的。"""
+    import sys
+    env = os.environ.get("NM_GIT_PATH")
+    if env and os.path.exists(env):
+        return env
+    if getattr(sys, "frozen", False):
+        app_dir = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cands = [
+        os.path.join(app_dir, "git", "cmd", "git.exe"),
+        os.path.join(os.path.dirname(app_dir), "git", "cmd", "git.exe"),
+        r"C:\Program Files\Git\cmd\git.exe",
+        r"C:\Program Files (x86)\Git\cmd\git.exe",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Git", "cmd", "git.exe"),
+    ]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    try:
+        r = subprocess.run(["git", "--version"], capture_output=True, text=True,
+                           creationflags=CREATE_NO_WINDOW, timeout=15)
+        if r.returncode == 0:
+            return "git"
+    except Exception:
+        pass
+    return ""
+
+
+def _askpass(tmpdir, token):
+    """生成一次性 askpass 脚本，token 只走环境变量，不落配置。"""
+    bat = os.path.join(tmpdir, "askpass.cmd")
+    with open(bat, "w", encoding="utf-8", newline="\r\n") as f:
+        f.write("@echo off\r\n")
+        f.write('echo %1 | findstr /I "username" >nul\r\n')
+        f.write("if %errorlevel%==0 (echo x-access-token) else (echo %NM_GIT_TOKEN%)\r\n")
+    env = os.environ.copy()
+    env["NM_GIT_TOKEN"] = token or ""
+    env["GIT_ASKPASS"] = bat
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run(git, cwd, args, timeout=180, env=None):
+    r = subprocess.run([git] + args, cwd=cwd, capture_output=True, text=True,
+                       creationflags=CREATE_NO_WINDOW, timeout=timeout,
+                       encoding="utf-8", errors="replace", env=env)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def ensure_repo(git, path, repo, token, branch):
+    """目录没有 .git 就 init + 关联远程（远程地址不含 token）。返回 (ok, msg)"""
+    if not os.path.isdir(path):
+        return False, "目录不存在：" + path
+    if not repo.strip():
+        return False, "还没填仓库地址"
+    gitdir = os.path.join(path, ".git")
+    if not os.path.isdir(gitdir):
+        code, out = _run(git, path, ["init"])
+        if code != 0:
+            return False, out
+        _run(git, path, ["checkout", "-b", branch])
+    gi = os.path.join(path, ".gitignore")
+    if not os.path.exists(gi):
+        try:
+            with open(gi, "w", encoding="utf-8") as f:
+                f.write(GITIGNORE)
+        except Exception:
+            pass
+    if not _run(git, path, ["config", "user.name"])[1].strip():
+        _run(git, path, ["config", "user.name", "牛马合同生成器"])
+    if not _run(git, path, ["config", "user.email"])[1].strip():
+        _run(git, path, ["config", "user.email", "noreply@local"])
+    # 远程地址不带 token，避免写进 .git/config
+    _run(git, path, ["remote", "remove", "origin"])
+    code, out = _run(git, path, ["remote", "add", "origin", repo.strip()])
+    return (code == 0), out
+
+
+def _with_askpass(repo, token, fn):
+    tmp = tempfile.mkdtemp(prefix="nmgit_")
+    try:
+        env = _askpass(tmp, token)
+        return fn(env)
+    finally:
+        for f in os.listdir(tmp):
+            try:
+                os.remove(os.path.join(tmp, f))
+            except Exception:
+                pass
+        try:
+            os.rmdir(tmp)
+        except Exception:
+            pass
+
+
+def _dirty_files(git, path):
+    code, out = _run(git, path, ["status", "--porcelain"])
+    return [ln for ln in out.splitlines() if ln.strip()]
+
+
+def push(path, repo, token, branch="main", message=""):
+    """提交并上传。返回 (ok, 说明)"""
+    git = find_git()
+    if not git:
+        return False, "没找到 git（便携版应该在软件目录下的 git\\cmd\\git.exe）"
+    ok, msg = ensure_repo(git, path, repo, token, branch)
+    if not ok:
+        return False, msg
+    _run(git, path, ["add", "-A"])
+    _run(git, path, ["commit", "-m", message or
+                     "同步 " + datetime.now().strftime("%Y-%m-%d %H:%M")])
+    _run(git, path, ["branch", "-M", branch])
+
+    def do(env):
+        return _run(git, path, ["push", "-u", "origin", branch], timeout=900, env=env)
+
+    code, out = _with_askpass(repo, token, do)
+    if code == 0:
+        return True, out
+    if "rejected" in out or "non-fast-forward" in out:
+        return False, ("远端有你本地没有的提交，被拒绝了。\n"
+                       "请先点「⬇ 从 GitHub 拉取」把远端合并下来，再上传。\n\n" + out)
+    return False, out
+
+
+def pull(path, repo, token, branch="main"):
+    """从 GitHub 拉取。本地有改动会先备份成 .patch。返回 (ok, 说明)"""
+    git = find_git()
+    if not git:
+        return False, "没找到 git"
+    ok, msg = ensure_repo(git, path, repo, token, branch)
+    if not ok:
+        return False, msg
+
+    notes = []
+    if _dirty_files(git, path):
+        try:
+            _, diff = _run(git, path, ["diff"])
+            _, untracked = _run(git, path, ["ls-files", "--others", "--exclude-standard"])
+            patch = os.path.join(path, "拉取前的本地改动_%s.patch"
+                                 % datetime.now().strftime("%Y%m%d_%H%M%S"))
+            with open(patch, "w", encoding="utf-8") as f:
+                f.write(diff or "")
+                if untracked:
+                    f.write("\n# 未跟踪文件：\n" + untracked)
+            notes.append("本地改动已备份：" + os.path.basename(patch))
+        except Exception as e:
+            notes.append("备份本地改动失败：" + str(e))
+
+    def do(env):
+        return _run(git, path, ["fetch", "origin", branch], timeout=900, env=env)
+
+    code, out = _with_askpass(repo, token, do)
+    if code != 0:
+        return False, out
+    code, out2 = _run(git, path, ["merge", "--ff-only", "origin/" + branch], timeout=300)
+    if code != 0:
+        # 对齐远端之前，先把当前 HEAD 存成一个本地分支，保证本地提交可找回
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        tag = "备份_" + stamp
+        _run(git, path, ["branch", tag])
+        code3, out3 = _run(git, path, ["reset", "--hard", "origin/" + branch], timeout=300)
+        if code3 != 0:
+            return False, out + "\n" + out2 + "\n" + out3
+        notes.append("本地与远端分叉，已对齐到远端；"
+                     "本地原状态存成了分支「%s」，需要时可切换回去。" % tag)
+    return True, "\n".join(notes + [out2])
+
+====================================================================
+### core/ai.py   （88 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""可选的 AI 核对接口（OpenAI 兼容）。不配置就不联网，不影响基本功能。"""
+import json
+import urllib.request
+
+DEFAULT_BASE = "https://api.deepseek.com/v1"
+DEFAULT_MODEL = "deepseek-chat"
+
+# 每个步骤核对哪些字段：(key, 显示名, 字段列表)
+GROUPS = [
+    ("items", "① 我的清单", "items"),
+    ("price", "③ 工程施工费用核算表",
+     ["parent_name", "project_name", "content", "audit_amount", "tax_rate"]),
+    ("bid", "④ 招标任务书",
+     ["project_type", "price_category", "audit_amount", "tax_rate", "duration", "payment"]),
+    ("award", "⑤ 中标结果",
+     ["contractor", "amount", "tax_rate", "duration"]),
+    ("contract", "⑥ 合同",
+     ["sign_date", "start_date", "end_date", "warranty", "payment", "pm_name", "pm_id"]),
+]
+
+LABELS = {
+    "parent_name": "工程名称（大项目）", "project_name": "施工项目全称",
+    "content": "工程内容", "audit_amount": "核算金额", "tax_rate": "税率",
+    "project_type": "项目类型", "price_category": "报价类别", "duration": "工期",
+    "payment": "付款方式", "contractor": "中标单位", "amount": "中标价",
+    "sign_date": "签订日期", "start_date": "开工日期", "end_date": "竣工日期",
+    "warranty": "质保期", "pm_name": "项目经理", "pm_id": "项目经理身份证",
+}
+
+
+def config_of(settings):
+    return {
+        "base": (settings.get("ai_base") or DEFAULT_BASE).rstrip("/"),
+        "key": settings.get("ai_key") or "",
+        "model": settings.get("ai_model") or DEFAULT_MODEL,
+    }
+
+
+def available(settings):
+    return bool(config_of(settings)["key"])
+
+
+def _call(cfg, messages, timeout=90):
+    body = json.dumps({
+        "model": cfg["model"], "messages": messages, "temperature": 0.2,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        cfg["base"] + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + cfg["key"]})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    return (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+
+
+PROMPT = """你是工程合同资料校对员。下面是「{scope}」这一步的数据。
+请检查：错别字、标点、名称前后不一致、金额/日期明显不合理、表述不通顺、数量单价明显填错。
+只输出 JSON，不要任何解释：
+{{"issues":[{{"field":"字段中文名","problem":"问题","suggestion":"改成什么"}}]}}
+没问题就输出 {{"issues":[]}}。
+数据：
+{data}"""
+
+
+def review(settings, scope_label, data):
+    """data 是 {中文标签: 值}；返回 [(字段, 问题, 建议), ...]"""
+    cfg = config_of(settings)
+    if not cfg["key"]:
+        raise RuntimeError("还没配置 AI 接口（点「AI 设置」填好密钥）")
+    prompt = PROMPT.format(scope=scope_label,
+                           data=json.dumps(data, ensure_ascii=False, indent=2))
+    text = (_call(cfg, [{"role": "user", "content": prompt}]) or "").strip()
+    if "```" in text:
+        text = text.split("```")[1]
+        if text.lower().startswith("json"):
+            text = text[4:]
+    try:
+        obj = json.loads(text[text.find("{"):text.rfind("}") + 1])
+    except Exception:
+        return [("", "模型返回的不是 JSON", text[:200])]
+    out = []
+    for it in obj.get("issues") or []:
+        out.append(((it.get("field") or "").strip(),
+                    (it.get("problem") or "").strip(),
+                    (it.get("suggestion") or "").strip()))
+    return out
+
+====================================================================
+### core/theme.py   （117 行）
+====================================================================
+# -*- coding: utf-8 -*-
+"""按当地日出/日落自动切换浅色/深色配色（KernelSU 那种观感）。"""
+import math
+from datetime import date, datetime, timedelta
+
+# 天津武清
+LAT, LON, TZ = 39.38, 117.05, 8.0
+
+LIGHT = {
+    "name": "light",
+    "BG": "#F6F8FB",
+    "CARD": "#E3EDFB",
+    "CARD2": "#EEF3FB",
+    "SURFACE": "#FFFFFF",
+    "TEXT": "#1B1C1E",
+    "HINT": "#6B7280",
+    "BORDER": "#D6DFEC",
+    "PRIMARY": "#3B6FC4",
+    "PRIMARY_D": "#2E5CA6",
+    "NAV_ON_BG": "#D8E6FA",
+    "NAV_ON_FG": "#1F4B8F",
+    "NAV_FG": "#4B5563",
+    "NAV_HOVER": "#E7EFFA",
+    "HEAD": "#EDF3FB",
+    "HEAD_FG": "#4B5563",
+    "SEL": "#CFE1F9",
+    "BTN": "#EEF2F8",
+    "BTN_HOVER": "#E2E9F3",
+    "ACCENT_FG": "#FFFFFF",
+    "SCROLL": "#C9D3E0",
+    "TROUGH": "#EEF1F5",
+}
+
+DARK = {
+    "name": "dark",
+    "BG": "#101214",
+    "CARD": "#1F2429",
+    "CARD2": "#262C33",
+    "SURFACE": "#171B1F",
+    "TEXT": "#E4E7EA",
+    "HINT": "#9AA3AD",
+    "BORDER": "#2C333A",
+    "PRIMARY": "#A8C7FA",
+    "PRIMARY_D": "#8FB4F0",
+    "NAV_ON_BG": "#2A3440",
+    "NAV_ON_FG": "#A8C7FA",
+    "NAV_FG": "#AEB6BF",
+    "NAV_HOVER": "#232A31",
+    "HEAD": "#232A31",
+    "HEAD_FG": "#B7BFC8",
+    "SEL": "#33465F",
+    "BTN": "#242A30",
+    "BTN_HOVER": "#2E353C",
+    "ACCENT_FG": "#0B1B2B",
+    "SCROLL": "#3A424A",
+    "TROUGH": "#14181C",
+}
+
+
+def _sun_times(day=None, lat=LAT, lon=LON, tz=TZ):
+    """返回 (日出, 日落) 的小时数（本地时间）；极昼/极夜返回 (0, 24)。"""
+    day = day or date.today()
+    n = day.timetuple().tm_yday
+    lng_hour = lon / 15.0
+
+    def event(rising):
+        t = n + ((6 if rising else 18) - lng_hour) / 24.0
+        m = 0.9856 * t - 3.289
+        l = (m + 1.916 * math.sin(math.radians(m))
+             + 0.020 * math.sin(math.radians(2 * m)) + 282.634) % 360
+        ra = math.degrees(math.atan(0.91764 * math.tan(math.radians(l)))) % 360
+        lq = (math.floor(l / 90)) * 90
+        raq = (math.floor(ra / 90)) * 90
+        ra = (ra + (lq - raq)) / 15.0
+        sin_dec = 0.39782 * math.sin(math.radians(l))
+        cos_dec = math.cos(math.asin(sin_dec))
+        cos_h = ((math.cos(math.radians(90.833)) - sin_dec * math.sin(math.radians(lat)))
+                 / (cos_dec * math.cos(math.radians(lat))))
+        if cos_h > 1:
+            return 0.0 if rising else 24.0
+        if cos_h < -1:
+            return 0.0
+        h = (360 - math.degrees(math.acos(cos_h))) if rising else math.degrees(math.acos(cos_h))
+        h /= 15.0
+        tt = h + ra - 0.06571 * t - 6.622
+        ut = (tt - lng_hour) % 24
+        return (ut + tz) % 24
+
+    return event(True), event(False)
+
+
+def is_night(now=None):
+    now = now or datetime.now()
+    rise, set_ = _sun_times(now.date())
+    h = now.hour + now.minute / 60.0
+    return h < rise or h >= set_
+
+
+def palette(now=None, mode="auto"):
+    """mode: auto / light / dark"""
+    if mode == "light":
+        return dict(LIGHT)
+    if mode == "dark":
+        return dict(DARK)
+    return dict(DARK if is_night(now) else LIGHT)
+
+
+def current_sun_info():
+    rise, set_ = _sun_times()
+    def fmt(h):
+        hh = int(h)
+        mm = int(round((h - hh) * 60))
+        if mm == 60:
+            hh, mm = (hh + 1) % 24, 0
+        return f"{hh:02d}:{mm:02d}"
+    return fmt(rise), fmt(set_)

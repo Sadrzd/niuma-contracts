@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+build/
+dist/
+发布/
+示例输出/
+源码给Gemini/
+给AI审查_*/
+*.log
+*.zip
+*.spec
+*.bak_*
+config.json
+*.key
+*.pem

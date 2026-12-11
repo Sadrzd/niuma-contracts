@@ -1,0 +1,67 @@
+{
+  "items": [
+    {
+      "key": "commit6",
+      "name": "6、承诺书.docx",
+      "tpl": "承诺书6.docx",
+      "kind": "docx",
+      "on": true
+    },
+    {
+      "key": "safety",
+      "name": "7、安全生产责任书.docx",
+      "tpl": "安全生产责任书.docx",
+      "kind": "copy",
+      "on": true
+    },
+    {
+      "key": "commit7",
+      "name": "7、承诺书.docx",
+      "tpl": "承诺书7.docx",
+      "kind": "docx",
+      "on": true
+    },
+    {
+      "key": "joint8",
+      "name": "8、联合承诺.docx",
+      "tpl": "联合承诺8.docx",
+      "kind": "docx",
+      "on": true
+    },
+    {
+      "key": "supplement",
+      "name": "补充协议.docx",
+      "tpl": "补充协议.docx",
+      "kind": "docx",
+      "on": true
+    },
+    {
+      "key": "seal_contract",
+      "name": "景观河道工程维护合同用章申请.xlsx",
+      "tpl": "合同用章申请.xlsx",
+      "kind": "seal_form",
+      "on": true
+    },
+    {
+      "key": "seal_bid",
+      "name": "景观河道招标文件盖章申请.docx",
+      "tpl": "招标文件盖章申请.docx",
+      "kind": "docx",
+      "on": true
+    },
+    {
+      "key": "list_noprice",
+      "name": "合同与承诺书后附清单.xlsx",
+      "tpl": "",
+      "kind": "list_noprice",
+      "on": true
+    },
+    {
+      "key": "list_price",
+      "name": "联合承诺后附清单.xlsx",
+      "tpl": "",
+      "kind": "list_price",
+      "on": true
+    }
+  ]
+}
