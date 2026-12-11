@@ -13,10 +13,17 @@ $ErrorActionPreference = 'Stop'
 try {
     if (-not (Test-Path -LiteralPath $Path)) { [Console]::Out.Write("NOEXIST"); exit }
     Add-Type -AssemblyName Microsoft.VisualBasic | Out-Null
-    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(
-        $Path,
-        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
-        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(
+            $Path,
+            [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+            [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+    } else {
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
+            $Path,
+            [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+            [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+    }
     [Console]::Out.Write("OK")
 } catch {
     [Console]::Out.Write("ERR:" + $_.Exception.Message)

@@ -176,8 +176,7 @@ def _read_any_impl(path):
 
 def _ocr_image_file(path):
     from . import ocr
-    img = ocr.prepare_image(path)
-    data = ocr.ocr_image_auto(img)
+    data = ocr.ocr_image_auto(path)
     if not data.get("ok"):
         return "image", "", []
     words = data.get("words") or []
@@ -400,6 +399,10 @@ def parse_award(text):
                     res["amount"] = v
                     break
 
+    # 金额合理性：过滤明显异常的值
+    if res["amount"] is not None and (res["amount"] <= 0 or res["amount"] > 1e8):
+        res["amount"] = None
+
     # 税率
     m = re.search(r"税率[^\d]{0,4}(\d+(?:\.\d+)?)\s*[%％]", flat)
     if m:
@@ -428,13 +431,18 @@ def parse_award(text):
             if len(name) >= 4 and not any(bad in name for bad in _NOT_A_NAME):
                 res["contractor"] = name
 
-    m = AWARD_DATE.search(flat)
-    if m:
-        from datetime import date as _date
-        try:
-            res["date"] = _date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            pass
+    # 落款日期通常在文末：取全文最后一个合法年份（2020–2035）的日期
+    from datetime import date as _date
+    all_dates = []
+    for m in AWARD_DATE.finditer(flat):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 2020 <= y <= 2035:
+            try:
+                all_dates.append(_date(y, mo, d))
+            except ValueError:
+                pass
+    if all_dates:
+        res["date"] = all_dates[-1]
     return res
 
 
@@ -521,24 +529,31 @@ def read_award_file(path):
 # 解析：工程施工费用核算表（扫描件 OCR 出来的一堆字）
 # --------------------------------------------------------------------------
 def _fix_paren_dash(s):
-    """括号里地名之间的“一/—/–”统一成半角 -，如（振华桥一京津高速）→（振华桥-京津高速）。"""
-    def fix(m):
-        inner = m.group(1)
+    """括号里地名之间的“一/—/–”统一成半角 -，保护“第一/统一”等正常词。"""
+    def _fix_inner(inner):
         if re.match(r"^(第|统一|唯一|十一|二十|一|二)", inner):
-            return "（" + inner + "）"
-        inner = re.sub(r"(?<=[\u4e00-\u9fa5])\s*[一—–－]\s*(?=[\u4e00-\u9fa5])", "-", inner)
-        return "（" + inner + "）"
-    s = re.sub(r"（([^（）]{2,40})）", fix, s)
-    s = re.sub(r"\(([^()]{2,40})\)", lambda m: "(" + re.sub(
-        r"(?<=[\u4e00-\u9fa5])\s*[一—–－]\s*(?=[\u4e00-\u9fa5])", "-", m.group(1)) + ")", s)
+            return inner
+        return re.sub(r"(?<=[\u4e00-\u9fa5])\s*[一—–－]\s*(?=[\u4e00-\u9fa5])", "-", inner)
+
+    s = re.sub(r"（([^（）]{2,40})）", lambda m: "（" + _fix_inner(m.group(1)) + "）", s)
+    s = re.sub(r"\(([^()]{2,40})\)", lambda m: "(" + _fix_inner(m.group(1)) + ")", s)
     return s
 
 
 def _clean_ocr(s):
     s = s or ""
-    for a, b in (("《匚", "工"), ("匚", "工"), ("㈠", "一"),
-                 ("〔", "（"), ("〕", "）"), ("丨", "工")):
+    for a, b in (
+        ("《匚", "工"), ("匚", "工"), ("丨", "工"), ("㈠", "一"),
+        ("〔", "（"), ("〕", "）"), ("％", "%"),
+        ("含税合汁", "含税合计"), ("安措赀", "安措费"),
+        ("北运问", "北运河"), ("雍阳园休", "雍阳园林"),
+    ):
         s = s.replace(a, b)
+    # 修正年份里的 O/o -> 0（如 2O26年 -> 2026年）
+    s = re.sub(r"2[0Oo](\d{2})\s*年", lambda m: f"20{m.group(1)}年", s)
+    # 合并数字内部被 OCR 拆开的空格（如 "17 750. 00" -> "17750.00"）
+    s = re.sub(r"(?<=\d)[ \t]+(?=\d)", "", s)
+    s = re.sub(r"(?<=\d)[ \t]*\.[ \t]*(?=\d)", ".", s)
     return _fix_paren_dash(s)
 
 
@@ -614,8 +629,8 @@ def extract_cost_sheet_info(text):
             return None
 
     m = None
-    for pat in (r"含\s*税\s*合\s*计[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
-                r"含\s*税\s*(?:总价|金额|价)[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
+    for pat in (r"(?<!不)含\s*税\s*合\s*计[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
+                r"(?<!不)含\s*税\s*(?:总价|金额|价)[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
                 r"(?<!不)合\s*税\s*总\s*价[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
                 r"核\s*算\s*金\s*额[^\d]{0,12}([\d,，]+(?:\.\d+)?)",
                 r"总\s*金\s*额[^\d]{0,12}([\d,，]+(?:\.\d+)?)"):
@@ -624,9 +639,18 @@ def extract_cost_sheet_info(text):
             m = (pat, v)
             break
     if not m:
-        v = _amt(r"[：:]\s*([\d,，]+(?:\.\d+)?)\s*元")
-        if v:
-            m = ("", v)
+        # 通用“：数字元”兜底，但跳过“不含税金额：…”——那是不含税价，
+        # 不是含税合计，留给后面的不含税×(1+税率）兜底推算
+        for mm in re.finditer(r"[：:]\s*([\d,，]+(?:\.\d+)?)\s*元", t):
+            if "不含税" in t[max(0, mm.start() - 8):mm.start()]:
+                continue
+            try:
+                v = float(mm.group(1).replace(",", "").replace("，", ""))
+            except ValueError:
+                continue
+            if v:
+                m = ("", v)
+                break
     if not m:
         mm = re.search(r"合\s*计[^\d]{0,8}([\d,，]+(?:\.\d+)?)", t)
         m = (mm.group(1), None) if mm else None
@@ -645,4 +669,19 @@ def extract_cost_sheet_info(text):
     m = re.search(r"税\s*率[^\d]{0,6}(\d+(?:\.\d+)?)\s*[%％]", t)
     if m:
         info["tax"] = m.group(1)
+
+    # 金额合理性：过滤明显异常的值；不含税+税率齐全但缺含税合计时兜底推算
+    amt = info.get("amount")
+    if amt is not None and (amt <= 0 or amt > 1e8):
+        info.pop("amount", None)
+        amt = None
+    if amt is None and info.get("tax"):
+        m2 = re.search(r"不含税(?:金额|价)?[^\d]{0,12}([\d,，]+(?:\.\d+)?)", t)
+        if m2:
+            try:
+                excl = float(m2.group(1).replace(",", "").replace("，", ""))
+                if 0 < excl <= 1e8:
+                    info["amount"] = round(excl * (1 + float(info["tax"]) / 100), 2)
+            except ValueError:
+                pass
     return info

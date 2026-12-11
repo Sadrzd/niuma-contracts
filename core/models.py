@@ -430,8 +430,8 @@ class ProjectData:
             # 其他合同类型用
             "甲方名称": self.party_a,
             "服务资质": self.service_qual,
-            "服务期间": (f"{cn_date(self.start_date)} 至 {cn_date(self.end_date)}"
-                         if self.start_date and self.end_date else ""),
+            "服务期间": (f"{cn_date(self.chain_start)} 至 {cn_date(self.chain_end)}"
+                         if self.chain_start and self.chain_end else ""),
         }
 
     # ---- 供 excel 使用 ----

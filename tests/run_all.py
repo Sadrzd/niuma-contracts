@@ -12,7 +12,8 @@ for p in (HERE, ROOT):
         sys.path.insert(0, p)
 
 MODULES = ["test_date_chain", "test_money", "test_reader_regex",
-           "test_docxfiller", "test_template_contract", "test_gitsync_static"]
+           "test_docxfiller", "test_template_contract", "test_gitsync_static",
+           "test_recycle"]
 
 
 def main():

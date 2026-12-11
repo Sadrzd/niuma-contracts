@@ -2184,7 +2184,14 @@ class App(_DND_BASE):
         self.update_idletasks()
         step = self.current_step
         if step == "price":
-            self._apply_price_doc(first)
+            k = reader.kind_of(first)
+            fname = os.path.basename(first)
+            if k == "excel" or any(w in fname for w in ("单价", "报价")):
+                self._apply_price_doc(first)
+            elif k in ("pdf", "image") or "核算" in fname:
+                self._apply_cost_sheet(first)
+            else:
+                self._apply_price_doc(first)
             return
         if step == "award":
             self._apply_award_doc(first)
@@ -2292,8 +2299,9 @@ class App(_DND_BASE):
         from core.recycle import send_to_recycle_bin
         for n in names:
             try:
-                if not send_to_recycle_bin(os.path.join(out, n)):
-                    raise RuntimeError("回收站失败")
+                ok_del, err = send_to_recycle_bin(os.path.join(out, n))
+                if not ok_del:
+                    raise RuntimeError(err or "回收站失败")
                 ok += 1
             except Exception as e:
                 fail.append(f"{n}：{e}")
@@ -2357,22 +2365,10 @@ class App(_DND_BASE):
                           ("delivery_end", "delivery_end"),
                           ("warranty_start", "warranty_start")):
             setattr(p, attr, parse_date(g(key)))
-        # 日期链条：用章申请 < 签订(工作日) < 开工(工作日)=签订+1 < 竣工=开工+工期
-        try:
-            if p.sign_date:
-                _wd = to_workday(p.sign_date)
-                if _wd != p.sign_date:
-                    p.sign_date = _wd
-                    self.v["sign_date"].set(_wd.isoformat())
-            if p.sign_date and (not p.start_date or p.start_date <= p.sign_date):
-                p.start_date = to_workday(p.sign_date + timedelta(days=1))
-                self.v["start_date"].set(p.start_date.isoformat())
-            if p.start_date and not p.end_date:
-                _n = max(1, duration_days(p.duration) or 10)
-                p.end_date = p.start_date + timedelta(days=_n - 1)
-                self.v["end_date"].set(p.end_date.isoformat())
-        except Exception:
-            pass
+        # 日期链条统一由 ProjectData.chain_apply / chain_start / chain_end 计算，
+        # 这里不再反向回写 self.v，避免误触发 trace 把自动值锁进 self.manual。
+        if p.sign_date:
+            p.sign_date = to_workday(p.sign_date)
         try:
             p.amount = float(g("amount") or 0)
         except ValueError:
@@ -2418,7 +2414,7 @@ class App(_DND_BASE):
             "bid_method": p.bid_method or s.get("bid_method", "谈判"),
             "cost_date": p.cost_date.isoformat() if p.cost_date else "",
             "pm_name": p.pm_name or s.get("pm_name") or "任杰",
-            "pm_phone": p.pm_phone or s.get("pm_phone") or "1364201276",
+            "pm_phone": p.pm_phone or s.get("pm_phone") or PM_DEFAULT[0]["phone"],
             "pm_id": p.pm_id or s.get("pm_id") or "12022219920304751X",
             "contractor": p.contractor or s.get("contractor", CONTRACTORS[0]),
             "amount": self._fmtnum(p.amount) if p.amount else "",
@@ -2441,8 +2437,7 @@ class App(_DND_BASE):
             "warranty_days": str(p.warranty_days),
             "warranty_start": p.warranty_start.isoformat() if p.warranty_start else "",
             "seal_date": (p.seal_date or p.sign_date).isoformat() if (p.seal_date or p.sign_date) else "",
-            "seal_bid_date": (p.seal_bid_date or p.seal_date or p.sign_date).isoformat()
-            if (p.seal_bid_date or p.seal_date or p.sign_date) else "",
+            "seal_bid_date": p.seal_bid_date.isoformat() if p.seal_bid_date else "",
             "sign_place_date": (p.sign_place_date or p.sign_date).isoformat()
             if (p.sign_place_date or p.sign_date) else "",
             "contract_file": "",
@@ -2657,6 +2652,8 @@ class App(_DND_BASE):
         self.items = []
         self.source_files = []
         self.list_path = None
+        self.project_file = None
+        self._created_dir = ""
         self._short_auto = True
         self._folder_auto = True
         self._content_auto = False

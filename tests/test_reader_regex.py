@@ -60,3 +60,38 @@ def test_award_basic_fields():
     assert r["amount"] == 17750.0
     assert r["tax"] == "6"
     assert r["date"] == date(2026, 11, 25)
+
+
+def test_paren_dash_halfwidth_keeps_normal_words():
+    assert reader._fix_paren_dash("(第一排污口)") == "(第一排污口)"
+    assert reader._fix_paren_dash("(统一管理)") == "(统一管理)"
+    assert reader._fix_paren_dash("(振华桥-京津高速)") == "(振华桥-京津高速)"
+    assert reader._fix_paren_dash("(振华桥一京津高速)") == "(振华桥-京津高速)"
+
+
+def test_clean_ocr_year_and_spaced_num():
+    assert reader._clean_ocr("2O26年 含税合汁：17 750. 00元") == "2026年 含税合计：17750.00元"
+    assert reader._clean_ocr("2o26年 北运问") == "2026年 北运河"
+
+
+def test_award_prefers_last_date():
+    r = reader.parse_award(
+        "中标通知书\n招标日期：2026年11月1日\n"
+        "天津市佳亿恒科技有限公司：\n含税合计：17750元\n"
+        "日期：2026年11月25日")
+    assert r["date"] == date(2026, 11, 25), "应取文末落款日而非正文招标日：%r" % (r["date"],)
+
+
+def test_award_amount_out_of_range_filtered():
+    r = reader.parse_award("中标通知书\n某某有限公司：\n含税合计：999999999元")
+    assert r["amount"] is None, "超过 1e8 的金额应被过滤：%r" % (r["amount"],)
+
+
+def test_cost_amount_fallback_from_excl_tax():
+    text = ("工程施工费用核算表\n"
+            "工程名称：景观河道绿化管护项目\n"
+            "不含税金额：16745.28元\n"
+            "税率：6%\n"
+            "施工内容：含公共卫生间维修等工程范围内全部工作内容且包含施工所需全部安措费。")
+    info = reader.extract_cost_sheet_info(text)
+    assert info.get("amount") == 17750.0, "不含税+税率齐全时应兜底推算含税合计：%r" % (info.get("amount"),)

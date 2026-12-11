@@ -126,25 +126,32 @@ def ocr_image(path, timeout=150):
 # --------------------------------------------------------------------------
 # 图片预处理：太小的放大，识别准很多
 # --------------------------------------------------------------------------
-def prepare_image(path, min_width=1600, max_side=4000):
-    """返回适合 OCR 的图片路径（必要时放大）。失败就返回原路径。"""
+def prepare_image(path, min_width=1800, max_side=4000, remove_red=False):
+    """返回适合 OCR 的图片路径：EXIF 摆正 + 放大 + 对比度增强；remove_red=True 可去红章。"""
     try:
-        from PIL import Image
+        from PIL import Image, ImageEnhance, ImageOps
     except ImportError:
         return path
     try:
-        im = Image.open(path)
+        im = ImageOps.exif_transpose(Image.open(path))
         w, h = im.size
-        if w >= min_width and max(w, h) <= max_side:
-            return path
         scale = min(min_width / max(w, 1), max_side / max(w, h, 1))
-        if scale <= 1:
-            return path
-        im2 = im.convert("RGB").resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        if scale > 1.0:
+            im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        if remove_red:
+            # 红章在 R 通道接近白色，可有效消除红章对黑字的遮挡
+            gray = im.convert("RGB").split()[0]
+        else:
+            gray = im.convert("L")
+        gray = ImageOps.autocontrast(gray, cutoff=1)
+        gray = ImageEnhance.Contrast(gray).enhance(1.4)
+        gray = ImageEnhance.Sharpness(gray).enhance(1.4)
+
         d = os.path.join(tempfile.gettempdir(), "shuiwu_ocr")
         os.makedirs(d, exist_ok=True)
-        out = os.path.join(d, "big_" + os.path.basename(path).rsplit(".", 1)[0] + ".png")
-        im2.save(out)
+        tag = "nored_" if remove_red else "prep_"
+        out = os.path.join(d, tag + os.path.basename(path).rsplit(".", 1)[0] + ".png")
+        gray.save(out)
         return out
     except Exception:
         return path
@@ -251,32 +258,64 @@ def reconstruct_table(words, min_cols=3, max_cols=14):
     cleaned = [r for r in rows if any(c.strip() for c in r)]
     return cleaned if len(cleaned) >= 2 else []
 
-def ocr_image_auto(path, min_words=20):
-    """扫描件可能是横着/倒着存的，自动转正后再认。"""
-    d = ocr_image(path)
-    if len(d.get("words") or []) >= min_words:
-        return d
-    try:
-        from PIL import Image
-        base = Image.open(path).convert("RGB")
-    except Exception:
-        return d
-    best = d
-    for rot in (90, 270, 180):
-        tmp = ""
+_OCR_KEYWORDS = ("工程", "项目", "合计", "含税", "税率", "中标", "有限公司", "金额", "单价", "数量", "日期")
+
+
+def _ocr_score(data):
+    """WinRT OCR 无置信度字段，用中文/数字密度 + 业务关键词命中率打分。"""
+    if not data or not data.get("ok"):
+        return -1.0
+    text = "".join(data.get("lines") or [])
+    if not text:
+        return 0.0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    digits = sum(1 for ch in text if ch.isdigit())
+    kw = sum(1 for k in _OCR_KEYWORDS if k in text)
+    junk = sum(1 for ch in text if ch in "|¦~`^_\\")
+    return cjk * 2.0 + digits * 0.8 + kw * 15.0 - junk * 2.0
+
+
+def ocr_image_auto(path, min_score=80.0):
+    """自动转正 + 去红章对比，按综合质量分取最优结果。"""
+    prep = prepare_image(path, remove_red=False)
+    best = ocr_image(prep)
+    best_score = _ocr_score(best)
+
+    # 若原方向分数偏低，尝试 90/270/180 旋转
+    if best_score < min_score:
         try:
-            tmp = path + ".rot%d.png" % rot
-            base.rotate(-rot, expand=True).save(tmp)
-            d2 = ocr_image(tmp)
-            if len(d2.get("words") or []) > len(best.get("words") or []):
-                d2["rotated"] = rot
-                best = d2
+            from PIL import Image
+            base = Image.open(prep).convert("RGB")
+            for rot in (90, 270, 180):
+                tmp = prep + f".rot{rot}.png"
+                try:
+                    base.rotate(-rot, expand=True).save(tmp)
+                    d2 = ocr_image(tmp)
+                    sc = _ocr_score(d2)
+                    if sc > best_score:
+                        d2["rotated"] = rot
+                        best, best_score = d2, sc
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
         except Exception:
             pass
-        finally:
-            if tmp:
-                try:
-                    os.remove(tmp)
-                except Exception:
-                    pass
+
+    # 若未命中核心关键词，再试一次“去红章”版本，取高分
+    best_text = "".join(best.get("lines") or [])
+    if not any(k in best_text for k in ("含税", "中标", "合计")):
+        nored = prepare_image(path, remove_red=True)
+        rot = best.get("rotated", 0)
+        if rot:
+            try:
+                from PIL import Image
+                Image.open(nored).rotate(-rot, expand=True).save(nored)
+            except Exception:
+                pass
+        d_nr = ocr_image(nored)
+        if _ocr_score(d_nr) > best_score:
+            d_nr["rotated"] = rot
+            best = d_nr
+
+    best["quality_score"] = round(best_score, 1)
     return best

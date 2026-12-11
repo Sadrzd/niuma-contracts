@@ -97,3 +97,13 @@ def test_unknown_duration_does_not_force_ten_days():
                     sign_date=date(2026, 12, 1), duration="尽快",
                     end_date=date(2027, 3, 1))
     assert p.chain_end == date(2027, 3, 1), "工期认不出来时不能硬塞 10 天"
+
+
+def test_service_period_uses_chain_dates():
+    p = ProjectData(sign_date=date(2026, 12, 1), duration="签订合同后5天内完工")
+    assert p.tokens()["服务期间"] == "2026年12月2日 至 2026年12月6日"
+
+
+def test_service_period_empty_without_sign():
+    p = ProjectData(duration="签订合同后5天内完工")
+    assert p.tokens()["服务期间"] == "", "没签合同就没法推服务期间"

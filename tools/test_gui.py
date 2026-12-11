@@ -93,12 +93,15 @@ def main():
     app.v["contractor"].set("某某公司")
     app.v["payment"].set("验收后付")
     app.v["pm_name"].set("任杰")
+    app._created_dir = r"C:\old_dir"
     app._reset_project()
     app.update()
     assert app.v["contractor"].get() == "", "承包方没清"
     assert app.v["payment"].get() == "", "付款方式没清"
     assert app.v["pm_name"].get() == "", "项目经理没清"
     assert app.v["seal_bid_date"].get() == "", "中标日期没清"
+    assert app._created_dir == "", "新建项目没清 _created_dir"
+    assert app.project_file is None, "新建项目没清 project_file"
     print("  新建项目清空 OK")
 
     # ---- 界面回归：竣工 = 开工 + 工期 - 1 ----
@@ -111,6 +114,45 @@ def main():
     app.update()
     assert app.v["end_date"].get() == "2026-12-11", app.v["end_date"].get()
     print("  竣工日期 = 开工+工期-1 OK")
+
+    # ---- 界面回归：seal_bid_date 为空时不拿签订日期兜底 ----
+    from core.models import ProjectData
+    app.data = ProjectData(sign_date=date(2026, 12, 1), seal_bid_date=None)
+    app._sync_ui_from_data()
+    app.update()
+    assert app.v["seal_bid_date"].get() == "", app.v["seal_bid_date"].get()
+    assert app._ui_to_data().valid_sign == date(2026, 12, 1), "seal_bid_date 兜底污染了 valid_sign"
+    print("  seal_bid_date 空值不兜底 OK")
+
+    # ---- 界面回归：默认项目经理电话 11 位 ----
+    app.data.pm_phone = ""
+    app.settings["pm_phone"] = ""
+    app._sync_ui_from_data()
+    app.update()
+    assert app.v["pm_phone"].get() == "13642101276", app.v["pm_phone"].get()
+    print("  默认项目经理电话 11 位 OK")
+
+    # ---- 界面回归：_ui_to_data 不污染 manual、不硬塞工期 ----
+    app._loading = True
+    app.v["start_date"].set("")
+    app.v["end_date"].set("")
+    app.v["sign_date"].set("2026-12-01")
+    app.v["duration"].set("尽快")
+    app.manual.discard("start_date")
+    app.manual.discard("end_date")
+    app._loading = False
+    p = app._ui_to_data()
+    assert "start_date" not in app.manual, "开工日期被 _ui_to_data 锁进 manual"
+    assert "end_date" not in app.manual, "竣工日期被 _ui_to_data 锁进 manual"
+    assert p.chain_end is None, "工期认不出来时竣工日期应为空：%r" % (p.chain_end,)
+    app._loading = True
+    app.v["sign_date"].set("2026-12-03")
+    app.v["duration"].set("5天内完工")
+    app._loading = False
+    p = app._ui_to_data()
+    assert p.chain_start == date(2026, 12, 4), p.chain_start
+    assert p.chain_end == date(2026, 12, 8), p.chain_end
+    print("  _ui_to_data 不污染 manual OK")
 
     app.destroy()
     print("\n冒烟测试通过")
