@@ -11,7 +11,10 @@ dist/
 *.bak_*
 config.json
 *.key
-*.pem源码汇总*.txt
+*.pem
+
+# 临时整理出来的大文本（需要时自己打开）
+源码汇总*.txt
 需求+源码*.txt
 core单独*.txt
 ui单独*.txt
