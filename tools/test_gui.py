@@ -154,6 +154,56 @@ def main():
     assert p.chain_end == date(2026, 12, 8), p.chain_end
     print("  _ui_to_data 不污染 manual OK")
 
+    # ---- 界面回归：工程地点优先从标题猜，不拿路段列第一行 ----
+    # （北运河清单：路段列 7 个不同河段，第一行是京津公路-光明桥；
+    #  标题才是整个工程范围，地点应为北运河（振华桥—京津高速））
+    from core.models import Item as _Item
+    app._reset_project()
+    app.items = [
+        _Item("弱电箱", "1200*600*600", "个", 2,
+              "京津公路-光明桥(河道西侧）；更换不锈钢箱", 0),
+        _Item("摄像机", "世友室外枪机", "个", 16,
+              "光明桥-雍阳桥(河道西侧）；更换海康400万像素室外枪机", 0),
+    ]
+    app.v["project_name"].set("")
+    app.v["location_input"].set("")
+    app._autofill_from_list(
+        "2026年北运河（振华桥—京津高速）监控维修工程.xls",
+        "2026年北运河（振华桥—京津高速）监控维修工程")
+    app.update()
+    assert app.v["location_input"].get() == "北运河（振华桥—京津高速）", \
+        app.v["location_input"].get()
+    print("  工程地点优先标题 OK")
+
+    # ---- 界面回归：标题里没有地点就不填，等手填 ----
+    app._reset_project()
+    app.items = [
+        _Item("弱电箱", "1200*600*600", "个", 2,
+              "京津公路-光明桥(河道西侧）；更换不锈钢箱", 0),
+    ]
+    app.v["project_name"].set("2026年测试项目施工工程")
+    app.v["location_input"].set("")
+    app._autofill_from_list("测试项目.xls", "2026年测试项目施工工程")
+    app.update()
+    assert app.v["location_input"].get() == "", app.v["location_input"].get()
+    print("  标题无地点时留空手填 OK")
+
+    # ---- 界面回归：手填的地点不被自动填充覆盖 ----
+    app._reset_project()
+    app.items = [
+        _Item("弱电箱", "1200*600*600", "个", 2,
+              "京津公路-光明桥(河道西侧）；更换不锈钢箱", 0),
+    ]
+    app.v["project_name"].set("")
+    app.v["location_input"].set("北运河（前进道-老米店闸）")
+    app._autofill_from_list(
+        "2026年北运河（振华桥—京津高速）监控维修工程.xls",
+        "2026年北运河（振华桥—京津高速）监控维修工程")
+    app.update()
+    assert app.v["location_input"].get() == "北运河（前进道-老米店闸）", \
+        app.v["location_input"].get()
+    print("  手填地点不被覆盖 OK")
+
     app.destroy()
     print("\n冒烟测试通过")
 

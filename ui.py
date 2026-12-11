@@ -971,13 +971,12 @@ class App(_DND_BASE):
             self.v["project_name"].set(name)
         self._on_project_name_change()
 
-        # 项目地点：清单里“路段/位置”那一栏（备注里分号前那段）
-        if not self.v["location_input"].get().strip() and self.items:
-            note = (self.items[0].note or "").strip()
-            if "；" in note:
-                cand = note.split("；")[0].strip(" ；;")
-                if 2 <= len(cand) <= 30:
-                    self.v["location_input"].set(cand)
+        # 项目地点：优先从标题猜；标题里没有就不填，等手填
+        # （路段列是每行不同的作业点，不能拿第一行当整个工程地点）
+        if not self.v["location_input"].get().strip():
+            loc = guess_location(self.v["project_name"].get())
+            if loc:
+                self.v["location_input"].set(loc)
 
         d = guess_date_from_name(os.path.basename(path))
         if d:
