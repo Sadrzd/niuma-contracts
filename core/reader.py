@@ -569,32 +569,6 @@ def _strip_lead(s):
     return s
 
 
-_BAD_NAME_HEAD = re.compile(r"^(在|于|由|对|为|经|并|且|根据|按照|兹|特|本|该|其)")
-
-
-AWARD_HINTS = ("中标通知书", "中标单位", "中标价", "贵方被招标小组", "贵单位",
-               "中标金额", "招标人", "招标单位", "投标文件")
-COST_HINTS = ("工程施工费用核算表", "核算表", "施工内容", "安措费", "综合单价",
-              "送件时间", "合计", "含税合计")
-
-
-def detect_kind(text):
-    """粗略判断这段文字是哪种单据：award / cost_sheet / unknown。"""
-    t = _clean_ocr(despace_cjk(text or ""))
-    if not t:
-        return "unknown"
-    award = sum(1 for k in AWARD_HINTS if k in t)
-    cost = sum(1 for k in COST_HINTS if k in t)
-    # “含税合计”两边都可能有，单靠它不足以判核算表，扣掉
-    if "含税合计" in t:
-        cost -= 1
-    if award >= 2 and award >= cost:
-        return "award"
-    if cost >= 2:
-        return "cost_sheet"
-    return "unknown"
-
-
 def extract_cost_sheet_info(text):
     """从核算表里抠出三层信息：
         parent  —— 工程名称（大项目），如“景观河道绿化养管及水面保洁项目”
@@ -612,20 +586,14 @@ def extract_cost_sheet_info(text):
         if "核算表" in ln2 or "费用" in ln2:
             continue
         ln2 = re.sub(r"^(工程名称|项目名称|工程)[：:]", "", ln2)
-        if _BAD_NAME_HEAD.match(ln2) or any(b in ln2 for b in
-                                            ("举办", "通知", "贵单位", "盖章", "招标")):
-            continue
         if len(ln2) >= 6 and ln2.endswith("项目"):
             info["parent"] = ln2
             parent_idx = i
             break
     if not info["parent"]:
         m = re.search(r"([\u4e00-\u9fa5（）()]{5,40}?项目)", t)
-        if m:
-            cand = re.sub(r"\s+", "", m.group(1))
-            if (not _BAD_NAME_HEAD.match(cand) and "核算表" not in cand
-                    and not any(b in cand for b in ("举办", "通知", "贵单位", "盖章", "招标"))):
-                info["parent"] = cand
+        if m and "核算表" not in m.group(1):
+            info["parent"] = re.sub(r"\s+", "", m.group(1))
 
     # 2) 施工内容（短行）：挨着大项目后面那条，通常以年份开头
     if parent_idx >= 0:

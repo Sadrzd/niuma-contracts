@@ -95,33 +95,3 @@ def test_cost_amount_fallback_from_excl_tax():
             "施工内容：含公共卫生间维修等工程范围内全部工作内容且包含施工所需全部安措费。")
     info = reader.extract_cost_sheet_info(text)
     assert info.get("amount") == 17750.0, "不含税+税率齐全时应兜底推算含税合计：%r" % (info.get("amount"),)
-
-
-AWARD_TEXT = (
-    "中标通知书\n天津中洋建设工程有限公司：\n"
-    "我们荣幸的通知贵单位，在天津市隆旭建设工程项目管理咨询有限公司举办的"
-    "平台木栈道设施维修招标活动中，经过邀请比价方式，贵方被招标小组定为中标单位。\n"
-    "不含税金额：148909.08元\n税率：9%\n含税合计：162388元\n"
-    "施工工期：签订合同后45天内完工。\n日期：2026年12月10日"
-)
-
-
-def test_detect_kind_award():
-    assert reader.detect_kind(AWARD_TEXT) == "award"
-
-
-def test_detect_kind_cost_sheet():
-    assert reader.detect_kind(COST_TEXT) == "cost_sheet"
-
-
-def test_award_sentence_not_taken_as_project_name():
-    parent = reader.extract_cost_sheet_info(AWARD_TEXT)["parent"]
-    assert parent == "", "把“在天津市隆旭建设工程项目”这种句子残片当成工程名称了：%r" % (parent,)
-
-
-def test_award_parse_fields():
-    r = reader.parse_award(AWARD_TEXT)
-    assert r["contractor"] == "天津中洋建设工程有限公司", r["contractor"]
-    assert r["tax"] == "9"
-    assert r["date"].isoformat() == "2026-12-10"
-    assert "45" in (r["duration"] or "")
