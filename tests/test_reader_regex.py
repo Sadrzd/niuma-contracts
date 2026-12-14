@@ -95,3 +95,30 @@ def test_cost_amount_fallback_from_excl_tax():
             "施工内容：含公共卫生间维修等工程范围内全部工作内容且包含施工所需全部安措费。")
     info = reader.extract_cost_sheet_info(text)
     assert info.get("amount") == 17750.0, "不含税+税率齐全时应兜底推算含税合计：%r" % (info.get("amount"),)
+
+
+def test_parse_number_variants():
+    assert reader.parse_number("1489099，08") == 1489099.08
+    assert reader.parse_number("1,489,099.08") == 1489099.08
+    assert reader.parse_number("1623") == 1623.0
+    assert reader.parse_number("") is None
+
+
+def test_amount_mismatch_detected():
+    bad, exp = reader.amount_mismatch(1623, 1489099.08, "9")
+    assert bad is True
+    assert exp == 1623118.0
+
+
+def test_amount_consistent_when_numbers_agree():
+    bad, exp = reader.amount_mismatch(17750, 16745.28, "6")
+    assert bad is False
+    assert exp == 17750.0
+
+
+def test_award_reads_untaxed():
+    r = reader.parse_award(
+        "中标通知书\n天津中洋建设工程有限公司：\n"
+        "不含税金额：1489099，08 元\n税率：9％\n含税合计：1623H8 元")
+    assert r["untaxed"] == 1489099.08
+    assert reader.amount_mismatch(r["amount"], r["untaxed"], r["tax"])[0] is True

@@ -365,7 +365,8 @@ def parse_award(text):
     """返回 {'contractor','amount','date','tax','duration'}"""
     t = despace_cjk(text or "")
     flat = re.sub(r"\s+", "", t)
-    res = {"contractor": "", "amount": None, "date": None, "tax": "", "duration": ""}
+    res = {"contractor": "", "amount": None, "date": None, "tax": "",
+           "duration": "", "untaxed": None}
 
     # 抬头：前几行里顶格的公司名（中标通知书一般第一行就是中标单位）
     for line in t.splitlines()[:8]:
@@ -383,13 +384,26 @@ def parse_award(text):
                 r"金额[^\d]{0,10}([\d,，]+(?:\.\d+)?)元"):
         m = re.search(pat, flat)
         if m:
-            try:
-                res["amount"] = float(m.group(1).replace(",", "").replace("，", ""))
+            v = parse_number(m.group(1))
+            if v:
                 if "万" in flat[m.end():m.end() + 2]:
-                    res["amount"] *= 10000
+                    v *= 10000
+                res["amount"] = v
                 break
-            except ValueError:
-                pass
+
+    # 不含税金额：用于和含税合计交叉校验
+    m = re.search(r"不含税(?:金额|价)?[^\d]{0,12}([\d,，]+(?:\.\d+)?)", flat)
+    if m:
+        v = parse_number(m.group(1))
+        if v:
+            res["untaxed"] = v
+
+    # 只有不含税+税率、没有含税合计时，按税率推算
+    if not res["amount"] and res.get("untaxed") and res.get("tax"):
+        exp = expected_with_tax(res["untaxed"], res["tax"])
+        if exp:
+            res["amount"] = exp
+            res["amount_from_tax"] = True
     if not res["amount"]:
         for pat in AWARD_AMOUNT_PATTERNS:
             m = re.search(pat, t)
@@ -569,6 +583,44 @@ def _strip_lead(s):
     return s
 
 
+def parse_number(s):
+    """把 OCR 出来的数字串转成 float，兼容千分位和全角逗号当小数点。
+
+    1,489,099.08 -> 1489099.08
+    1489099，08  -> 1489099.08
+    1623         -> 1623.0
+    """
+    s = (s or "").strip().replace(" ", "").replace("\u3000", "")
+    if not s:
+        return None
+    if re.fullmatch(r"\d{1,3}([,，]\d{3})+(\.\d+)?", s):
+        s = re.sub(r"[,，]", "", s)
+    elif re.fullmatch(r"\d+[,，]\d{2}", s):
+        s = s.replace("，", ".").replace(",", ".")
+    else:
+        s = s.replace(",", "").replace("，", "")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def expected_with_tax(untaxed, tax):
+    """不含税 × (1 + 税率%) 应等于含税合计。"""
+    try:
+        return round(float(untaxed) * (1 + float(tax) / 100.0), 2)
+    except Exception:
+        return None
+
+
+def amount_mismatch(amount, untaxed, tax, tol=1.0):
+    """含税合计与推算值是否对不上。返回 (是否不一致, 推算值)。"""
+    exp = expected_with_tax(untaxed, tax)
+    if not amount or not exp:
+        return False, None
+    return abs(float(amount) - exp) > tol, exp
+
+
 def extract_cost_sheet_info(text):
     """从核算表里抠出三层信息：
         parent  —— 工程名称（大项目），如“景观河道绿化养管及水面保洁项目”
@@ -664,6 +716,13 @@ def extract_cost_sheet_info(text):
                 v = None
         if v:
             info["amount"] = v
+
+    # 不含税金额（用于和含税合计交叉校验）
+    m = re.search(r"不\s*含\s*税[^\d]{0,12}([\d,，]+(?:\.\d+)?)", t)
+    if m:
+        v = parse_number(m.group(1))
+        if v:
+            info["untaxed"] = v
 
     # 税率：如“税率6%”“税率：6％”
     m = re.search(r"税\s*率[^\d]{0,6}(\d+(?:\.\d+)?)\s*[%％]", t)

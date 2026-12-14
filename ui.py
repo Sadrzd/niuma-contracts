@@ -1334,6 +1334,19 @@ class App(_DND_BASE):
                 total = info["amount"]
         except Exception:
             info = {}
+        if total:
+            bad, exp = reader.amount_mismatch(total, info.get("untaxed"), info.get("tax"))
+            if bad and exp:
+                if messagebox.askyesno(
+                        "金额对不上",
+                        "读到的合计：%s 元\n"
+                        "不含税 %s × (1+%s%%) = %s 元\n\n"
+                        "两份数对不上，多半是 OCR 把数字认错了。\n\n"
+                        "用推算的 %s 元吗？（点“否”＝保持 %s）"
+                        % (self._fmtnum(total), self._fmtnum(info["untaxed"]),
+                           info["tax"], self._fmtnum(exp), self._fmtnum(exp),
+                           self._fmtnum(total))):
+                    total = exp
         filled = []
         if info.get("parent"):
             self.v["parent_name"].set(info["parent"])
@@ -1450,11 +1463,28 @@ class App(_DND_BASE):
         except Exception as e:
             messagebox.showerror("读取失败", str(e))
             return
+        # 含税合计 与 不含税×(1+税率) 对不上时，让用户自己选
+        bad, exp = reader.amount_mismatch(res.get("amount"), res.get("untaxed"),
+                                          res.get("tax"))
+        if bad and exp:
+            if messagebox.askyesno(
+                    "金额对不上",
+                    "读到的含税合计：%s 元\n"
+                    "不含税 %s × (1+%s%%) = %s 元\n\n"
+                    "两份数对不上，多半是 OCR 把数字认错了。\n\n"
+                    "用推算的 %s 元吗？（点“否”＝保持 %s）"
+                    % (self._fmtnum(res["amount"]), self._fmtnum(res["untaxed"]),
+                       res["tax"], self._fmtnum(exp), self._fmtnum(exp),
+                       self._fmtnum(res["amount"]))):
+                res["amount"] = exp
+
         got = []
         if res.get("contractor"):
             got.append("中标单位：" + res["contractor"])
         if res.get("amount"):
             got.append("中标价：" + self._fmtnum(res["amount"]) + " 元")
+        if res.get("untaxed"):
+            got.append("不含税：" + self._fmtnum(res["untaxed"]) + " 元")
         if res.get("date"):
             got.append("日期：" + cn_date(res["date"]))
         if res.get("tax"):
