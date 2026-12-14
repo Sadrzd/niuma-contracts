@@ -578,13 +578,18 @@ class App(_DND_BASE):
     def _init_manual_traces(self):
         def mark(key):
             def cb(*_a):
-                if getattr(self, "_loading", False):
+                if getattr(self, "_loading", False) or getattr(self, "_date_syncing", False):
                     return
                 self.manual.add(key)
             return cb
         for k in self.MANUAL_KEYS:
             if k in self.v:
                 self.v[k].trace_add("write", mark(k))
+        for k in ("sign_date", "duration", "warranty"):
+            if k in self.v:
+                self.v[k].trace_add(
+                    "write",
+                    lambda *a: self.after(300, self._sync_chain_dates))
         for k in ("sign_date", "start_date"):
             if k in self.v:
                 self.v[k].trace_add(
@@ -779,6 +784,23 @@ class App(_DND_BASE):
             self.step_frames[key] = f
         return self.step_frames[key]
 
+    def _sync_chain_dates(self):
+        """把日期链算出的开工/竣工写回界面（手改过的不覆盖）。"""
+        if getattr(self, "_date_syncing", False):
+            return
+        try:
+            p = self._ui_to_data()
+        except Exception:
+            return
+        self._date_syncing = True
+        try:
+            if "start_date" not in self.manual and p.chain_start:
+                self.v["start_date"].set(p.chain_start.isoformat())
+            if "end_date" not in self.manual and p.chain_end:
+                self.v["end_date"].set(p.chain_end.isoformat())
+        finally:
+            self._date_syncing = False
+
     def _show_step(self, key):
         self.current_step = key
         for k, f in self.step_frames.items():
@@ -797,6 +819,7 @@ class App(_DND_BASE):
             self._refresh_price_tree()
         if key == "contract":
             self._on_contract_type()
+            self._sync_chain_dates()
         self._refresh_nav()
 
     # ---------------- ① 我的清单 ----------------

@@ -204,6 +204,30 @@ def main():
         app.v["location_input"].get()
     print("  手填地点不被覆盖 OK")
 
+    # ---- 界面回归：日期链自动刷新开工/竣工 ----
+    app.v["sign_date"].set("2026-12-15")
+    app.v["duration"].set("签订合同后 45 天内完工")
+    app.v["seal_bid_date"].set("2026-12-10")
+    app.v["start_date"].set("2026-12-07")     # 旧值
+    app.v["end_date"].set("2026-12-09")
+    app.manual.discard("start_date")
+    app.manual.discard("end_date")
+    app._show_step("contract")
+    app.update()
+    assert app.v["start_date"].get() == "2026-12-16", app.v["start_date"].get()
+    assert app.v["end_date"].get() == "2027-01-29", app.v["end_date"].get()
+    print("  日期链自动刷新界面 OK")
+
+    # 手改开工后不再被覆盖
+    app.v["start_date"].set("2026-12-25")
+    app.update()
+    app.v["sign_date"].set("2026-12-28")
+    app.update()
+    app._sync_chain_dates()
+    app.update()
+    assert app.v["start_date"].get() == "2026-12-25", "手改的开工日期被覆盖了"
+    print("  手改开工不被覆盖 OK")
+
     app.destroy()
     print("\n冒烟测试通过")
 
