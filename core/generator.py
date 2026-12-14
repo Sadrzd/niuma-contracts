@@ -156,9 +156,17 @@ def gen_others(p: ProjectData, out_dir: str, items=None) -> list:
         elif kind == "seal_form":
             fill_cells(tpl_xlsx(it["tpl"]), dst, p.seal_form_cells())
         elif kind == "list_noprice":
-            write_item_list(p, dst, False)
+            src = getattr(p, "list_file", "") or ""
+            if src and os.path.exists(src):
+                copy_file(src, dst)          # 原件原样复制
+            else:
+                write_item_list(p, dst, False)
         elif kind == "list_price":
-            write_item_list(p, dst, True)
+            src = getattr(p, "price_file", "") or ""
+            if src and os.path.exists(src):
+                copy_file(src, dst)          # 综合单价表原件原样复制
+            else:
+                write_item_list(p, dst, True)
         else:
             continue
         made.append(name)

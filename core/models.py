@@ -197,7 +197,9 @@ class ProjectData:
     audit_amount: float = 0.0        # 核算表/综合单价出来的核算金额（招标任务书用）
     content_source: str = "auto"     # 工程内容来源：auto=按清单拼 / cost_sheet=核算表 / manual=手改
     apply_date_mode: str = "next"    # 用章申请日期：award=中标通知书当天 / next=次日
-    manual_fields: list = field(default_factory=list)   # 用户手改过的字段，自动填充不得覆盖
+    manual_fields: list = field(default_factory=list)
+    list_file: str = ""      # 第①步放进来的工程量清单原件
+    price_file: str = ""     # 第③步放进来的综合单价表原件   # 用户手改过的字段，自动填充不得覆盖
     contract_type: str = "施工合同"
 
     # ---- 日期 ----

@@ -1465,6 +1465,7 @@ class App(_DND_BASE):
             self.v["target_total"].set(self._fmtnum(total))
         self._refresh_items()
         self._refresh_price_tree()
+        self._price_file = path
         kept = self._archive_file(path, rename="综合单价")
         self.lbl_price_src.configure(text="已读取并存入项目文件夹：" +
                                      (kept or os.path.basename(path)) + " — " + how)
@@ -1962,9 +1963,66 @@ class App(_DND_BASE):
             f"  中标通知书日期：{p.seal_bid_date or '（未读入）'}\n\n"
             "合同用章申请不在这里出，到第⑦步「生成其余全部文件」时一起生成。")
 
+    def _check_attachments(self, action="生成"):
+        """提醒：后附清单要用的两个原件是否都放进来了。"""
+        root, out = self._out_dir()
+        if not getattr(self, "_list_file", "") and os.path.isdir(out):
+            for fn in sorted(os.listdir(out)):
+                low = fn.lower()
+                if (low.endswith(".xls") or low.endswith(".xlsx")) \
+                        and "综合单价" not in fn and "后附清单" not in fn:
+                    self._list_file = os.path.join(out, fn)
+                    break
+        if not getattr(self, "_price_file", ""):
+            cand = os.path.join(out, "综合单价.xlsx")
+            if os.path.exists(cand):
+                self._price_file = cand
+        missing = []
+        if not getattr(self, "_list_file", "") or not os.path.exists(self._list_file):
+            missing.append("第①步的工程量清单")
+        if not getattr(self, "_price_file", "") or not os.path.exists(self._price_file):
+            missing.append("第③步的综合单价表")
+        if not missing:
+            return True
+        return messagebox.askyesno(
+            "还缺原件",
+            "这两个后附清单是直接用你的原件复制的：\n"
+            "   · 合同与承诺书后附清单  ← 第①步的清单\n"
+            "   · 联合承诺后附清单      ← 第③步的综合单价表\n\n"
+            "现在缺：\n" + "\n".join("   · " + m for m in missing) +
+            "\n\n继续" + action + "吗？\n"
+            "（选“否”先去补，缺的那份会先用软件模板生成空表）")
+
+    def _find_contract_file(self, out):
+        """在项目文件夹里找第⑥步生成的合同，找不到返回 ""。"""
+        if not os.path.isdir(out):
+            return ""
+        cands = []
+        for fn in os.listdir(out):
+            low = fn.lower()
+            if not low.endswith(".docx"):
+                continue
+            if "合同" not in fn:
+                continue
+            if "后附清单" in fn or "用章申请" in fn:
+                continue
+            cands.append(os.path.join(out, fn))
+        if not cands:
+            return ""
+        cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return cands[0]
+
     def _print_rest(self):
         """一键打印其余文件：份数按文件类型定（清单 6 份、用章 1 份、其余 3 份）。"""
         root, out = self._out_dir()
+        if not self._check_attachments("打印"):
+            return
+        contract = self._find_contract_file(out)
+        if not contract:
+            messagebox.showwarning(
+                "还没有合同",
+                "第⑥步的合同还没生成，这次先只打印其余文件。\n\n"
+                "需要合同请先到第⑥步点「生成合同」，再回来打印。")
         items = [it for it in library.load_others() if it.get("on", True)]
         jobs = []
         missing = []
@@ -1989,6 +2047,10 @@ class App(_DND_BASE):
                 p = os.path.join(out, name)
                 if name and os.path.exists(p):
                     jobs.append((p, self._copies_for(name)))
+        contract = self._find_contract_file(out)
+        if contract:
+            jobs.insert(0, (contract, 3))
+
         if not jobs:
             messagebox.showinfo("没有可打印的", "其余文件还没生成。")
             return
@@ -2056,7 +2118,7 @@ class App(_DND_BASE):
         act.pack(fill="x", pady=(6, 6), side="bottom")
         ttk.Button(act, text="⑦ 生成其余全部文件", style="Accent.TButton",
                    command=lambda: self._gen("rest")).pack(side="left")
-        ttk.Button(act, text="🖨 一键打印（用章1份，其余3份）",
+        ttk.Button(act, text="🖨 一键打印（含合同3份）",
                    command=self._print_rest).pack(side="left", padx=8)
         ttk.Separator(act, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(act, text="添加文件…", command=self._others_add).pack(side="left", padx=2)
@@ -2401,6 +2463,8 @@ class App(_DND_BASE):
                 if self.v["tender_seal_date"].get() != _v:
                     self.v["tender_seal_date"].set(_v)
         p.manual_fields = sorted(getattr(self, "manual", set()) or [])
+        p.list_file = getattr(self, "_list_file", "") or ""
+        p.price_file = getattr(self, "_price_file", "") or ""
         _m = g("apply_date_mode")
         p.apply_date_mode = ("award" if _m == "中标通知书当天"
                              else "manual" if _m == "手动填写" else "next")
@@ -2532,6 +2596,8 @@ class App(_DND_BASE):
                 return
             os.rename(old, out)
             self._created_dir = out
+            if self.source_files:
+                self._list_file = self.source_files[0]
             self._set_status("文件夹已改名为：" + os.path.basename(out))
         except Exception as e:
             messagebox.showwarning(
@@ -2550,6 +2616,8 @@ class App(_DND_BASE):
                 "本工程跳过这一步",
                 "已勾选“不用报核算申请”，这一步不生成文件。\n\n"
                 "到第③步把核算部的《工程施工费用核算表》放进来就行。")
+            return
+        if key == "rest" and not self._check_attachments("生成"):
             return
         try:
             root, out = self._out_dir()
@@ -2654,6 +2722,8 @@ class App(_DND_BASE):
         self._folder_auto = False
         self._content_auto = (getattr(self.data, "content_source", "auto") == "auto")
         self.manual = set(getattr(self.data, "manual_fields", []) or [])
+        self._list_file = getattr(self.data, "list_file", "") or ""
+        self._price_file = getattr(self.data, "price_file", "") or ""
         self._sync_ui_from_data()
         if hasattr(self, "lbl_src"):
             self.lbl_src.configure(text="当前清单：（来自已打开的项目）")

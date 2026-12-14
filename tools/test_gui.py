@@ -11,7 +11,19 @@ sys.path.insert(0, ROOT)
 import ui  # noqa: E402
 
 
+def _stub_dialogs():
+    """把弹框全部打桩，避免测试挂住。"""
+    from tkinter import messagebox
+    messagebox.showinfo = lambda *a, **k: None
+    messagebox.showwarning = lambda *a, **k: None
+    messagebox.showerror = lambda *a, **k: None
+    messagebox.askyesno = lambda *a, **k: True
+    messagebox.askokcancel = lambda *a, **k: True
+    ui.messagebox = messagebox
+
+
 def main():
+    _stub_dialogs()
     ui.enable_dpi()
     app = ui.App()
     app.update()
@@ -227,6 +239,60 @@ def main():
     app.update()
     assert app.v["start_date"].get() == "2026-12-25", "手改的开工日期被覆盖了"
     print("  手改开工不被覆盖 OK")
+
+    # ---- 界面回归：合同进打印队列（3 份，排最前）----
+    _pr = os.path.join(tempfile.gettempdir(), "gui_print")
+    import shutil as _sh
+    _sh.rmtree(_pr, ignore_errors=True)
+    app.v["root"].set(_pr)
+    app.v["project_name"].set("2026年打印测试工程")
+    app._on_project_name_change()
+    app.v["short_name"].set("打印测试")
+    app.v["audit_date"].set("2026.12.14")
+    app._auto_folder()
+    _, pout = app._out_dir()
+    os.makedirs(pout, exist_ok=True)
+    assert app._find_contract_file(pout) == "", "空目录不该找到合同"
+    cpath = os.path.join(pout, "2026年打印测试工程合同.docx")
+    open(cpath, "w", encoding="utf-8").write("x")
+    open(os.path.join(pout, "合同与承诺书后附清单.xlsx"), "w", encoding="utf-8").write("x")
+    found = app._find_contract_file(pout)
+    assert found == cpath, "没找到合同或找错了：%r" % (found,)
+    assert "合同与承诺书后附清单" not in found
+    print("  合同进打印队列 OK")
+
+    # ---- 界面回归：后附清单直接用原件 ----
+    from core.models import Item as _Item
+    _at = os.path.join(tempfile.gettempdir(), "gui_att")
+    import shutil as _sh2
+    _sh2.rmtree(_at, ignore_errors=True)
+    app.v["root"].set(_at)
+    app.v["project_name"].set("2026年后附清单测试")
+    app._on_project_name_change()
+    app.v["short_name"].set("后附清单")
+    app.v["audit_date"].set("2026.12.14")
+    app._auto_folder()
+    src_dir = os.path.join(tempfile.gettempdir(), "gui_att_src")
+    os.makedirs(src_dir, exist_ok=True)
+    lf = os.path.join(src_dir, "清单原件.xlsx")
+    pf = os.path.join(src_dir, "综合单价原件.xlsx")
+    open(lf, "w", encoding="utf-8").write("LIST-ORIG")
+    open(pf, "w", encoding="utf-8").write("PRICE-ORIG")
+    app.source_files = [lf]
+    app._price_file = pf
+    app._create_project_folder()
+    app.items = [_Item("钠灯", "250W", "个", 2, "换", 70)]
+    app._refresh_items()
+    app._show_step("rest")
+    app._gen("rest")
+    _, aout = app._out_dir()
+    got = {}
+    for fn in os.listdir(aout):
+        if "后附清单" in fn:
+            got[fn] = open(os.path.join(aout, fn), encoding="utf-8", errors="replace").read()[:16]
+    assert got.get("合同与承诺书后附清单.xlsx") == "LIST-ORIG", got
+    assert got.get("联合承诺后附清单.xlsx") == "PRICE-ORIG", got
+    print("  后附清单用原件 OK")
 
     app.destroy()
     print("\n冒烟测试通过")
