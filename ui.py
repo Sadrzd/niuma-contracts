@@ -1327,6 +1327,14 @@ class App(_DND_BASE):
             rows, total, how, kind, text = reader.read_price_file(path)
         except Exception:
             pass
+        kind_guess = reader.detect_kind(text)
+        if kind_guess == "award":
+            messagebox.showwarning(
+                "像是中标通知书，不是核算表",
+                "这份文件里读到了“中标通知书 / 中标单位”这类内容。\n\n"
+                "核算表请到第③步放；中标通知书请到第⑤步「放入中标通知书」。\n"
+                "这次没有存档，也没有改你的数据。")
+            return
         info = {}
         try:
             info = reader.extract_cost_sheet_info(text)
@@ -1466,6 +1474,13 @@ class App(_DND_BASE):
             return
         if not messagebox.askyesno("核对中标通知书",
                                    how + "\n\n" + "\n".join(got) + "\n\n填进去吗？"):
+            return
+        if reader.detect_kind(text) == "cost_sheet":
+            messagebox.showwarning(
+                "像是核算表，不是中标通知书",
+                "这份文件里读到了“核算表 / 施工内容 / 安措费”这类内容。\n\n"
+                "中标通知书请到第⑤步放；核算表请到第③步放。\n"
+                "这次没有存档。")
             return
         if res.get("contractor") and "contractor" not in self.manual:
             self.v["contractor"].set(res["contractor"])
