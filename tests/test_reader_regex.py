@@ -122,3 +122,40 @@ def test_award_reads_untaxed():
         "不含税金额：1489099，08 元\n税率：9％\n含税合计：1623H8 元")
     assert r["untaxed"] == 1489099.08
     assert reader.amount_mismatch(r["amount"], r["untaxed"], r["tax"])[0] is True
+
+
+# 一个工作簿里三张清单：以前只取行数最多的一张
+TABLE1 = [["序号", "设施类别", "单位", "工程量", "单价", "金额"],
+          ["1", "木栈桥防护栏杆", "m", "311.6", "285", "88806"],
+          ["2", "木栈桥防护栏杆", "m", "104.8", "285", "29868"],
+          ["", "", "", "", "", ""],
+          ["", "", "", "", "770434.5", "770434.5"]]
+TABLE2 = [["序号", "设施类别", "单位", "工程量", "单价", "金额"],
+          ["1", "木栈桥及平台地面", "㎡", "481", "158", "75998"],
+          ["2", "木栈桥及平台地面", "㎡", "333.2", "158", "52645.6"]]
+TABLE3 = [["序号", "设施类别", "单位", "工程量", "单价", "金额"],
+          ["1", "观景亭", "㎡", "80", "49.21875", "3937.5"],
+          ["2", "木栈桥及平台地面", "㎡", "216.2", "20", "4324"]]
+
+
+def test_multi_sheet_rows_merged():
+    rows, how = reader.parse_price_table([TABLE1, TABLE2, TABLE3])
+    assert len(rows) == 6, "三张表应该合并成 6 行，实际 %d 行" % len(rows)
+    assert "3 个表合并" in how, how
+
+
+def test_multi_sheet_total_recomputed():
+    import os as _os, tempfile
+    rows, how = reader.parse_price_table([TABLE1, TABLE2, TABLE3])
+    expect = round(311.6 * 285 + 104.8 * 285 + 481 * 158 + 333.2 * 158
+                   + 80 * 49.21875 + 216.2 * 20, 2)
+    got = round(sum(float(r["qty"]) * float(r["price"]) for r in rows), 2)
+    assert got == expect, (got, expect)
+
+
+def test_duplicate_rows_within_one_sheet_kept():
+    tb = [["序号", "设施类别", "单位", "工程量", "单价", "金额"],
+          ["1", "木栈桥防护栏杆", "m", "72.6", "280", "20328"],
+          ["2", "木栈桥防护栏杆", "m", "72.6", "280", "20328"]]
+    rows, _ = reader.parse_price_table([tb])
+    assert len(rows) == 2, "同规格不同位置的两行不该被合并，实际 %d 行" % len(rows)

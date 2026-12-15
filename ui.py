@@ -1437,15 +1437,30 @@ class App(_DND_BASE):
         except Exception as e:
             messagebox.showerror("读取失败", str(e))
             return
+        # 不管认没认出、对不对得上，先把原件存进项目文件夹
+        self._price_file = path
+        kept_early = self._archive_file(path, rename="综合单价")
+
         if not rows:
-            messagebox.showwarning("没认出来", "没从这个文件里认出单价表。\n\n" + how)
+            if kept_early:
+                self.lbl_price_src.configure(text="已存档：" + kept_early + "（没认出单价行）")
+            messagebox.showinfo(
+                "已存档",
+                "文件已存进项目文件夹：" + (kept_early or os.path.basename(path)) +
+                "\n\n没能从这个文件里认出单价行（不影响存档和打印）。\n"
+                "联合承诺后附清单会直接复制这份原件。")
+            self._save_project(silent=True)
             return
         pairs, missing = self._match_prices(rows)
         if not pairs:
-            messagebox.showwarning(
-                "对不上清单",
-                f"认出 {len(rows)} 行，但没有一行能和当前清单对上名字。\n\n"
-                "可以先在第①步重新导入清单，或者直接手填单价。")
+            if kept_early:
+                self.lbl_price_src.configure(text="已存档：" + kept_early + "（没和清单对上）")
+            messagebox.showinfo(
+                "已存档",
+                "文件已存进项目文件夹：" + (kept_early or os.path.basename(path)) +
+                f"\n\n认出 {len(rows)} 行，但没有一行能和当前清单对上名字。\n"
+                "不影响存档和打印；联合承诺后附清单会直接复制这份原件。")
+            self._save_project(silent=True)
             return
         preview = "\n".join(f"   {it.name}    单价 {self._fmtnum(pr)}" for it, pr in pairs[:8])
         if len(pairs) > 8:
@@ -1883,8 +1898,26 @@ class App(_DND_BASE):
                 box.grid_remove()
 
     # ---------------- ⑦ 其余文件 ----------------
-    PRINT_COPIES = (("合同与承诺书后附清单", 6), ("联合承诺后附清单", 6),
+    PRINT_COPIES = (("合同与承诺书后附清单", 6), ("联合承诺后附清单", 3),
                     ("用章申请", 1), ("招标文件盖章申请", 1))
+
+    def _print_rank(self, path):
+        """打印顺序：两个申请 → 合同 → 合同后附清单 → 补充协议
+        → 联合承诺 → 联合承诺后附清单 → 其他。"""
+        n = os.path.basename(path or "")
+        if "用章申请" in n:
+            return 1
+        if "盖章申请" in n:
+            return 2
+        if "后附清单" in n:
+            return 4 if "合同与承诺书" in n else 7
+        if "补充协议" in n:
+            return 5
+        if "联合承诺" in n:
+            return 6
+        if "合同" in n and n.lower().endswith(".docx"):
+            return 3
+        return 8
 
     def _copies_for(self, name):
         for key, n in self.PRINT_COPIES:
@@ -1993,6 +2026,57 @@ class App(_DND_BASE):
             "\n\n继续" + action + "吗？\n"
             "（选“否”先去补，缺的那份会先用软件模板生成空表）")
 
+    def _order_jobs(self, jobs):
+        """打印顺序（所有项目都一样）：
+
+        两个申请 → 合同3份 → 后附清单3份 → 补充协议
+        → 6、承诺书 → 后附清单3份 → 其余承诺书
+        → 联合承诺 → 联合承诺后附清单 → 其他
+        """
+        bucket = {"app": [], "contract": [], "list": [], "promise6": [],
+                  "promise": [], "supp": [], "union": [], "union_list": [],
+                  "extra": []}
+        for p, n in jobs:
+            base = os.path.basename(p)
+            if "用章申请" in base or "盖章申请" in base:
+                bucket["app"].append((p, n))
+            elif "合同与承诺书后附清单" in base:
+                bucket["list"].append((p, n))
+            elif "联合承诺后附清单" in base:
+                bucket["union_list"].append((p, n))
+            elif "联合承诺" in base:
+                bucket["union"].append((p, n))
+            elif "补充协议" in base:
+                bucket["supp"].append((p, n))
+            elif "承诺书" in base:
+                if base.startswith("6、") or "6、承诺书" in base:
+                    bucket["promise6"].append((p, n))
+                else:
+                    bucket["promise"].append((p, n))
+            elif base.lower().endswith(".docx") and "合同" in base:
+                bucket["contract"].append((p, n))
+            else:
+                bucket["extra"].append((p, n))
+
+        def by_name(items):
+            return sorted(items, key=lambda j: os.path.basename(j[0]))
+
+        seq = []
+        seq += by_name(bucket["app"])
+        seq += by_name(bucket["contract"])
+        if bucket["list"]:
+            seq.append((bucket["list"][0][0], 3))    # 合同后 3 份清单
+        seq += by_name(bucket["supp"])
+        seq += by_name(bucket["promise6"])
+        if bucket["list"]:
+            seq.append((bucket["list"][0][0], 3))    # 6、承诺书后 3 份清单
+        seq += by_name(bucket["promise"])
+        seq += by_name(bucket["union"])
+        seq += by_name(bucket["union_list"])
+        seq += by_name(bucket["extra"])
+        return seq
+
+
     def _find_contract_file(self, out):
         """在项目文件夹里找第⑥步生成的合同，找不到返回 ""。"""
         if not os.path.isdir(out):
@@ -2023,7 +2107,13 @@ class App(_DND_BASE):
                 "还没有合同",
                 "第⑥步的合同还没生成，这次先只打印其余文件。\n\n"
                 "需要合同请先到第⑥步点「生成合同」，再回来打印。")
-        items = [it for it in library.load_others() if it.get("on", True)]
+        _src = getattr(self, "_others", None)
+        if not _src:
+            _src = library.load_others()
+        items = [it for it in _src if it.get("on", True)]
+        if not items:
+            messagebox.showinfo("没勾选文件", "第⑦步清单里一个文件都没勾选。\n先勾选要打印的文件，或点「添加文件…」。")
+            return
         jobs = []
         missing = []
         for it in items:
@@ -2047,9 +2137,11 @@ class App(_DND_BASE):
                 p = os.path.join(out, name)
                 if name and os.path.exists(p):
                     jobs.append((p, self._copies_for(name)))
-        contract = self._find_contract_file(out)
-        if contract:
-            jobs.insert(0, (contract, 3))
+        if getattr(self, "print_contract", None) is not None and self.print_contract.get():
+            cpath = self._find_contract_file(out)
+            if cpath:
+                jobs.append((cpath, 3))
+        jobs = self._order_jobs(jobs)
 
         if not jobs:
             messagebox.showinfo("没有可打印的", "其余文件还没生成。")
@@ -2143,14 +2235,26 @@ class App(_DND_BASE):
         self.tree_others.pack(side="left", fill="both", expand=True)
         vs.pack(side="left", fill="y")
         self.tree_others.bind("<Double-1>", lambda e: self._others_toggle())
+        self.tree_others.bind("<Button-1>", self._others_click, add="+")
 
         self._others = library.load_others()
+        self.print_contract = tk.BooleanVar(value=True)   # 一键打印是否带上合同
         self._refresh_others()
+
+    def _others_click(self, event):
+        row = self.tree_others.identify_row(event.y)
+        if row == "contract":
+            self.print_contract.set(not self.print_contract.get())
+            self._refresh_others()
 
     def _refresh_others(self):
         if not hasattr(self, "tree_others"):
             return
         self.tree_others.delete(*self.tree_others.get_children())
+        # 第一行固定是「⑥ 合同」，勾上就一起打印（3 份）
+        self.tree_others.insert("", "end", iid="contract", values=(
+            "☑" if self.print_contract.get() else "☐",
+            "⑥ 合同（3 份）", "第⑥步生成", "—"))
         for i, it in enumerate(self._others):
             self.tree_others.insert("", "end", iid=str(i), values=(
                 "☑" if it.get("on", True) else "☐",
@@ -2166,7 +2270,12 @@ class App(_DND_BASE):
 
     def _others_sel(self):
         s = self.tree_others.selection()
-        return int(s[0]) if s else None
+        if not s:
+            return None
+        try:
+            return int(s[0])
+        except ValueError:
+            return "contract"
 
     def _others_toggle(self):
         i = self._others_sel()
@@ -2380,7 +2489,8 @@ class App(_DND_BASE):
                 got += [os.path.basename(p) for p in glob.glob(os.path.join(out, pat))]
             return got
         if key == "rest":
-            return [it["name"] for it in library.load_others() if it.get("on", True)]
+            _src = getattr(self, "_others", None) or library.load_others()
+            return [it["name"] for it in _src if it.get("on", True)]
         return []
 
     def _delete_step(self, key=None):
@@ -2621,9 +2731,11 @@ class App(_DND_BASE):
             return
         try:
             root, out = self._out_dir()
-            made = generator.run_step(key, p, out, {
-                "contract_file": self.v["contract_file"].get().strip()
-                if "contract_file" in self.v else ""})
+            opts = {"contract_file": self.v["contract_file"].get().strip()
+                    if "contract_file" in self.v else ""}
+            if key == "rest" and getattr(self, "_others", None):
+                opts["items"] = [it for it in self._others if it.get("on", True)]
+            made = generator.run_step(key, p, out, opts)
             self._after_gen(p, out, made)
         except Exception as e:
             traceback.print_exc()

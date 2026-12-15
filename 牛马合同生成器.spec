@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('templates', 'templates')]
 binaries = []
-hiddenimports = ['ui', 'ai_dialog', 'github_dialog', 'core', 'core.generator', 'core.library', 'core.models', 'core.docxfiller', 'core.xlsxfiller', 'core.importers', 'core.paths', 'core.money', 'core.reader', 'core.ocr', 'core.recycle', 'core.printing', 'core.ai', 'core.gitsync', 'xlrd', 'openpyxl', 'docx', 'pdfplumber', 'pdfminer', 'pypdf']
+hiddenimports = ['ui', 'ai_dialog', 'github_dialog', 'core', 'core.generator', 'core.library', 'core.models', 'core.docxfiller', 'core.xlsxfiller', 'core.importers', 'core.paths', 'core.money', 'core.reader', 'core.ocr', 'core.recycle', 'core.printing', 'core.rebuild', 'core.ai', 'core.gitsync', 'xlrd', 'openpyxl', 'docx', 'pdfplumber', 'pdfminer', 'pypdf']
 datas += collect_data_files('pdfminer')
 datas += collect_data_files('pdfplumber')
 tmp_ret = collect_all('tkinterdnd2')

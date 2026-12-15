@@ -276,7 +276,20 @@ def main():
     os.makedirs(src_dir, exist_ok=True)
     lf = os.path.join(src_dir, "清单原件.xlsx")
     pf = os.path.join(src_dir, "综合单价原件.xlsx")
-    open(lf, "w", encoding="utf-8").write("LIST-ORIG")
+    # 清单原件做成真的 xlsx（两个表），才能验证“几个表出几个表”
+    import openpyxl as _ox
+    _wb = _ox.Workbook()
+    _wb.remove(_wb.active)
+    for _i in range(2):
+        _s = _wb.create_sheet("表%d" % (_i + 1))
+        _s.cell(1, 1, "测试标题")
+        for _j, _h in enumerate(["序号", "位置", "设施类别", "问题描述",
+                                 "单位", "工程量", "维修内容", "现场照片"], 1):
+            _s.cell(2, _j, _h)
+        _s.cell(3, 1, 1); _s.cell(3, 2, "位置A"); _s.cell(3, 3, "设施A")
+        _s.cell(3, 4, "问题"); _s.cell(3, 5, "m"); _s.cell(3, 6, 12.5)
+        _s.cell(3, 7, "维修内容A")
+    _wb.save(lf)
     open(pf, "w", encoding="utf-8").write("PRICE-ORIG")
     app.source_files = [lf]
     app._price_file = pf
@@ -290,9 +303,45 @@ def main():
     for fn in os.listdir(aout):
         if "后附清单" in fn:
             got[fn] = open(os.path.join(aout, fn), encoding="utf-8", errors="replace").read()[:16]
-    assert got.get("合同与承诺书后附清单.xlsx") == "LIST-ORIG", got
+    _att = os.path.join(aout, "合同与承诺书后附清单.xlsx")
+    assert os.path.exists(_att), "后附清单没生成"
+    import openpyxl as _ox2
+    _awb = _ox2.load_workbook(_att)
+    assert len(_awb.sheetnames) == 2, "原件两个表，生成也应该是两个：%r" % (_awb.sheetnames,)
+    _ws = _awb[_awb.sheetnames[0]]
+    _hdr = [_ws.cell(2, c).value for c in range(1, 7)]
+    assert _hdr == ["序号", "名称", "规格型号", "单位", "数量", "备注"], _hdr
+    assert _ws.cell(3, 2).value == "设施A"
+    assert _ws.cell(3, 3).value == "维修内容A"
     assert got.get("联合承诺后附清单.xlsx") == "PRICE-ORIG", got
     print("  后附清单用原件 OK")
+
+    # ---- 界面回归：打印顺序与份数 ----
+    assert app._print_rank("景观河道工程维护合同用章申请.xlsx") == 1
+    assert app._print_rank("景观河道招标文件盖章申请.docx") == 2
+    assert app._print_rank("2026年某某工程合同.docx") == 3
+    assert app._print_rank("合同与承诺书后附清单.xlsx") == 4
+    assert app._print_rank("补充协议.docx") == 5
+    assert app._print_rank("8、联合承诺.docx") == 6
+    assert app._print_rank("联合承诺后附清单.xlsx") == 7
+    assert app._print_rank("6、承诺书.docx") == 8
+    assert app._copies_for("联合承诺后附清单.xlsx") == 3
+    assert app._copies_for("合同与承诺书后附清单.xlsx") == 6
+    print("  打印顺序与份数 OK")
+
+    # ---- 界面回归：只打勾选的文件 ----
+    app._show_step("rest")
+    app.update()
+    rows = app.tree_others.get_children()
+    assert rows and rows[0] == "contract", "合同那一行应该在表格最上面"
+    assert app.print_contract.get() is True
+    for it in app._others:
+        it["on"] = ("后附清单" in it.get("name", ""))
+    app._refresh_others()
+    app.update()
+    _n = sum(1 for it in app._others if it.get("on"))
+    assert _n == 2, _n
+    print("  只打勾选的文件 OK")
 
     app.destroy()
     print("\n冒烟测试通过")

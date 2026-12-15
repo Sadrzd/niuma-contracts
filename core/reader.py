@@ -244,20 +244,38 @@ def parse_price_table(tables):
     """从表格里抽 名称/单位/数量/单价/金额。返回 (行, 说明)。行是 dict。"""
     from .importers import sheet_to_items
 
-    best, best_desc, best_score = [], "", -1
+    # 每个表单独解析，然后全部合并（一个工作簿里常有好几张清单，
+    # 以前只留分数最高的那一张，会把别的表整张丢掉）
+    _SKIP_NAME = ("合计", "小计", "总计", "总合计")
+    merged, descs, table_sigs = [], [], set()
     for tb in tables:
         try:
             items, hidx, desc = sheet_to_items(tb)
         except Exception:
             continue
-        score = len(items) * 10 + sum(1 for it in items if it.price)
-        if score > best_score:
-            best, best_desc, best_score = items, desc, score
-    if best:
-        rows = [{"name": it.name, "model": it.model, "unit": it.unit,
-                 "qty": it.qty, "note": it.note, "price": it.price}
-                for it in best]
-        return rows, ("表格 " + best_desc if best_desc else "表格")
+        if not items:
+            continue
+        rows_this = []
+        for it in items:
+            name = (it.name or "").strip()
+            if not name or any(k in name for k in _SKIP_NAME):
+                continue
+            rows_this.append({"name": it.name, "model": it.model, "unit": it.unit,
+                              "qty": it.qty, "note": it.note, "price": it.price})
+        if not rows_this:
+            continue
+        # 只有“整张表完全重复”才跳过；表内同规格不同位置的行要保留
+        sig = tuple((r["name"], r["unit"], round(float(r["qty"] or 0), 3),
+                     round(float(r["price"] or 0), 4)) for r in rows_this)
+        if sig in table_sigs:
+            continue
+        table_sigs.add(sig)
+        descs.append(desc)
+        merged.extend(rows_this)
+    if merged:
+        head = descs[0] if descs else ""
+        tag = ("表格 %d 个表合并，" % len(descs)) if len(descs) > 1 else "表格 "
+        return merged, (tag + head if head else tag.strip("，"))
 
     # 没有规范表头时，按“有名字又有数字”的行硬凑
     out = []
@@ -477,6 +495,13 @@ def read_price_file(path):
     total = total_from_text(text)
     if total is None:
         total = total_from_tables(tables)
+    # 多张表合并时，表里的“合计”只覆盖其中一张，改成按合并后的明细重算
+    if len(tables) > 1 and rows:
+        _s = 0.0
+        for r in rows:
+            _s += float(r.get("qty") or 0) * float(r.get("price") or 0)
+        if _s > 0:
+            total = round(_s, 2)
     if total is None and rows:
         s = 0.0
         for r in rows:

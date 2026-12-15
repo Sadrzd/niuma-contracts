@@ -13,7 +13,7 @@ for p in (HERE, ROOT):
 
 MODULES = ["test_date_chain", "test_money", "test_reader_regex",
            "test_docxfiller", "test_template_contract", "test_gitsync_static",
-           "test_recycle"]
+           "test_recycle", "test_rebuild"]
 
 
 def main():

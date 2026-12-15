@@ -40,14 +40,29 @@ foreach ($j in $jobs) {
                 $excel.DisplayAlerts = $false
             }
             $wb = $excel.Workbooks.Open($p, 0, $true)
-            $ws = $wb.Worksheets.Item(1)
-            try {
-                $ws.PageSetup.Orientation = 2
-                $ws.PageSetup.Zoom = $false
-                $ws.PageSetup.FitToPagesWide = 1
-                $ws.PageSetup.FitToPagesTall = $false
-            } catch {}
-            for ($i = 0; $i -lt $n; $i++) { $ws.PrintOut() }
+            # 一个工作簿里可能有好几张表：全部打印，每张都竖向、所有列压在一页宽
+            # 必须先激活该表再改 PageSetup，否则部分版本（含 WPS）会改到别处去
+            $setup_err = ""
+            foreach ($ws in $wb.Worksheets) {
+                try {
+                    $ws.Activate()
+                    $ws.PageSetup.Orientation = 1   # 1=竖向 2=横向
+                    $ws.PageSetup.Zoom = $false
+                    $ws.PageSetup.FitToPagesWide = 1
+                    $ws.PageSetup.FitToPagesTall = $false
+                    # 打印区域按“真正有内容的范围”定，不用 UsedRange：
+                    # 原表删过照片会留下很宽的空列，UsedRange 把它们算进去，
+                    # 竖向打印时装不下，左右两侧就被裁掉
+                    $lastRow = $ws.Cells.Find("*", [Type]::Missing, [Type]::Missing,
+                        [Type]::Missing, 1, 2).Row
+                    $lastCol = $ws.Cells.Find("*", [Type]::Missing, [Type]::Missing,
+                        [Type]::Missing, 2, 2).Column
+                    $ws.PageSetup.PrintArea = $ws.Range($ws.Cells(1, 1),
+                        $ws.Cells($lastRow, $lastCol)).Address()
+                } catch { $setup_err += ($ws.Name + ":" + $_.Exception.Message + "; ") }
+                for ($i = 0; $i -lt $n; $i++) { $ws.PrintOut() }
+            }
+            if ($setup_err -ne "") { throw ("页面设置失败 " + $setup_err) }
             $wb.Close($false)
             $ok = $true
         }

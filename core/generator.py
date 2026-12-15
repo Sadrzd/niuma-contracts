@@ -156,10 +156,18 @@ def gen_others(p: ProjectData, out_dir: str, items=None) -> list:
         elif kind == "seal_form":
             fill_cells(tpl_xlsx(it["tpl"]), dst, p.seal_form_cells())
         elif kind == "list_noprice":
+            # 后附清单：拿第①步的原始清单改造成干净的表（去图片、去现场照片、
+            # 维修内容→规格型号、位置→备注，几个表就出几个表）
             src = getattr(p, "list_file", "") or ""
+            done = False
             if src and os.path.exists(src):
-                copy_file(src, dst)          # 原件原样复制
-            else:
+                try:
+                    from .rebuild import rebuild_attachment_list
+                    rebuild_attachment_list(src, dst)
+                    done = True
+                except Exception:
+                    done = False
+            if not done:
                 write_item_list(p, dst, False)
         elif kind == "list_price":
             src = getattr(p, "price_file", "") or ""
@@ -201,7 +209,7 @@ def run_step(key: str, p: ProjectData, out_dir: str, extra=None) -> list:
     if key == "contract":
         return [gen_contract(p, out_dir, extra.get("contract_file", ""))]
     if key == "rest":
-        return gen_others(p, out_dir)
+        return gen_others(p, out_dir, extra.get("items"))
     return []
 
 
